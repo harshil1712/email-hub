@@ -1,0 +1,45 @@
+.npmrc
+  s_9dee58de4c4c84::t_d21f0347b111ac 1
+migrations/0001_initial.sql
+  s_9dee58de4c4c84::t_a98aaa4e739f5c 1-64
+src/lib/api.ts
+  s_9dee58de4c4c84::t_b60076e41b512b 1-46
+src/main.tsx
+  s_9dee58de4c4c84::t_6d42adcf3c1cd3 1-22
+src/routes/__root.tsx
+  s_9dee58de4c4c84::t_966ea9a5153446 1-14
+src/routes/index.tsx
+  s_9dee58de4c4c84::t_d08e226fe78d06 1-7
+src/routes/thread.$threadId.tsx
+  s_9dee58de4c4c84::t_c5588c0a867055 1-12
+src/types.d.ts
+  s_9dee58de4c4c84::t_0e89cee3d54ab7 1
+worker/db/schema.ts
+  s_9dee58de4c4c84::t_55195c9ba06e9c 1-62
+worker/email-utils.ts
+  s_45d0b02946671b::t_b8c5c12091f171 1-14
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.10",
+  "base_commit_sha": "6972ac5b7abb500c12ef1641b82d8800bf530e4d",
+  "prompts": {},
+  "sessions": {
+    "s_45d0b02946671b": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_02df290f4ffe1xJRYHuONOYJCh",
+        "model": "gpt-5.6-sol"
+      },
+      "human_author": "Harshil Agrawal <harshil@cloudflare.com>"
+    },
+    "s_9dee58de4c4c84": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_04861648affeqEh5nVN7M3vlDL",
+        "model": "gpt-5.6-sol"
+      },
+      "human_author": "Harshil Agrawal <harshil@cloudflare.com>"
+    }
+  }
+}
