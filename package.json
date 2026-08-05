@@ -1,0 +1,43 @@
+{
+  "name": "email-hub",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsr generate && tsc --noEmit && vite build",
+    "deploy": "npm run build && wrangler deploy",
+    "typecheck": "tsr generate && tsc --noEmit",
+    "test": "vitest run --config vitest.config.ts",
+    "cf-typegen": "wrangler types",
+    "db:migrate:local": "wrangler d1 migrations apply email-hub-db --local",
+    "db:migrate:remote": "wrangler d1 migrations apply email-hub-db --remote"
+  },
+  "dependencies": {
+    "@cloudflare/kumo": "^2.9.1",
+    "@phosphor-icons/react": "^2.1.10",
+    "@tanstack/react-router": "^1.170.19",
+    "agents": "^0.20.1",
+    "ai": "^7.0.52",
+    "drizzle-orm": "^0.45.2",
+    "hono": "^4.13.0",
+    "postal-mime": "^2.7.5",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "workers-ai-provider": "^4.0.0",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "^1.50.0",
+    "@tanstack/router-plugin": "^1.168.24",
+    "@tanstack/router-cli": "^1.167.22",
+    "@types/node": "^26.1.2",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "@vitejs/plugin-react": "^6.0.1",
+    "typescript": "^7.0.2",
+    "vite": "^8.1.5",
+    "vitest": "^4.1.5",
+    "wrangler": "^4.118.0"
+  }
+}

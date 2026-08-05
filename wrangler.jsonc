@@ -1,0 +1,63 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "email-hub",
+  "main": "worker/index.ts",
+  "compatibility_date": "2026-08-05",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "assets": {
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*", "/health", "/agents/*"]
+  },
+  "vars": {
+    "AI_MODEL": "@cf/zai-org/glm-5.2",
+    "SEND_ENABLED": "false"
+  },
+  "secrets": {
+    "required": ["EMAIL_SECRET"]
+  },
+  "ai": {
+    "binding": "AI"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "email-hub-db",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "./migrations"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "MAIL_OBJECTS",
+      "bucket_name": "email-hub-objects"
+    }
+  ],
+  "send_email": [
+    {
+      "name": "EMAIL",
+      "allowed_sender_addresses": [
+        "support@example.com",
+        "hello@example.com"
+      ]
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "EmailAgent",
+        "class_name": "EmailAgent"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["EmailAgent"]
+    }
+  ],
+  "observability": {
+    "enabled": true
+  }
+}

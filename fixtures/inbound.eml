@@ -1,0 +1,13 @@
+From: Casey Rivers <casey@example.net>
+To: Atlas Support <support@example.com>
+Subject: Local inbound smoke test
+Message-ID: <email-hub-smoke-test@example.net>
+Date: Wed, 05 Aug 2026 15:15:00 +0200
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+
+Hello Atlas team,
+
+This message verifies local Email Routing, Agent dispatch, D1 metadata, and R2 storage.
+
+Casey
