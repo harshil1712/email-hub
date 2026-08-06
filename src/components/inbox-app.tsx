@@ -103,6 +103,7 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
   const [preview, setPreview] = useState<{ url: string; name: string | null; mimeType: string } | null>(null);
   const [htmlBodies, setHtmlBodies] = useState<Record<string, string>>({});
   const [renderedHtml, setRenderedHtml] = useState<Record<string, boolean>>({});
+  const [expandedMessages, setExpandedMessages] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
     let active = true;
@@ -183,6 +184,9 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
       .then((thread) => {
         if (!active) return;
         setDetail(thread);
+        setExpandedMessages(
+          Object.fromEntries(thread.messages.map((message, index) => [message.id, index === thread.messages.length - 1])),
+        );
         // Marking read is a separate command; it must not block display.
         if (thread.unread) {
           void api(`/api/threads/${selectedThreadId}/read`, {
@@ -288,7 +292,11 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
       setReply("");
       replyKey.current = null;
       setNotice("Reply sent");
-      setDetail(await api<ThreadDetail>(`/api/threads/${detail.id}`));
+      const updatedThread = await api<ThreadDetail>(`/api/threads/${detail.id}`);
+      setDetail(updatedThread);
+      setExpandedMessages(
+        Object.fromEntries(updatedThread.messages.map((message, index) => [message.id, index === updatedThread.messages.length - 1])),
+      );
     } catch (error) {
       // 503 means the provider acceptance is uncertain: surface an explicit
       // "do not send again automatically" message and do NOT auto-retry.
@@ -429,13 +437,15 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
                 <ArrowLeftIcon size={18} />
               </Button>
               <div>
-                <span className="mailbox-chip" style={{ "--mailbox-color": detail.mailboxColor } as React.CSSProperties}>
-                  {detail.mailboxAddress}
-                </span>
+                <p className="eyebrow">Email thread · {detail.messages.length} {detail.messages.length === 1 ? "message" : "messages"}</p>
                 <h2>{detail.subject}</h2>
-                <p>
-                  {detail.participantName || detail.participantAddress} <span>&lt;{detail.participantAddress}&gt;</span>
-                </p>
+                <div className="conversation-participants">
+                  <span>{detail.participantName || detail.participantAddress}</span>
+                  <span aria-hidden="true">↔</span>
+                  <span className="mailbox-chip" style={{ "--mailbox-color": detail.mailboxColor } as React.CSSProperties}>
+                    {detail.mailboxAddress}
+                  </span>
+                </div>
               </div>
               <Button variant="outline" size="sm">
                 <ArrowUpRightIcon size={14} /> Open profile
@@ -457,47 +467,70 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
                   const mine = message.direction === "outbound";
                   const hasHtml = message.htmlKind === "approved_outbound";
                   const showHtml = hasHtml && renderedHtml[message.id];
+                  const expanded = expandedMessages[message.id] ?? true;
                   return (
-                    <article key={message.id} className={`message-card ${mine ? "mine" : "theirs"}`}>
-                      <header>
+                    <article key={message.id} className={`message-card ${mine ? "mine" : "theirs"} ${expanded ? "expanded" : "collapsed"}`}>
+                      <button
+                        type="button"
+                        className="message-envelope-header"
+                        aria-expanded={expanded}
+                        aria-label={`${expanded ? "Collapse" : "Expand"} message from ${message.fromAddress}`}
+                        onClick={() => setExpandedMessages((current) => ({ ...current, [message.id]: !expanded }))}
+                      >
                         <span className="message-avatar">
                           {mine ? detail.mailboxName.slice(0, 1) : initials(detail.participantName, detail.participantAddress)}
                         </span>
-                        <div>
-                          <strong>{mine ? detail.mailboxName : detail.participantName || detail.participantAddress}</strong>
-                          <span>{mine ? detail.mailboxAddress : detail.participantAddress}</span>
+                        <div className="message-addresses">
+                          <div className="message-sender-line">
+                            <strong>{mine ? detail.mailboxName : detail.participantName || detail.participantAddress}</strong>
+                            <span className="message-direction">{mine ? "Sent" : "Received"}</span>
+                          </div>
+                          {expanded ? (
+                            <>
+                              <span><b>From</b> {message.fromAddress}</span>
+                              <span><b>To</b> {message.toAddress}</span>
+                            </>
+                          ) : (
+                            <span className="message-snippet">{message.textBody.replace(/\s+/g, " ")}</span>
+                          )}
                         </div>
-                        <time>{new Date(message.occurredAt).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}</time>
-                      </header>
-                      {showHtml && htmlBodies[message.id] ? (
-                        <div
-                          className="message-html"
-                          // Only server-verified approved outbound HTML is rendered.
-                          dangerouslySetInnerHTML={{ __html: htmlBodies[message.id] }}
-                        />
-                      ) : (
-                        <p>{message.textBody}</p>
-                      )}
-                      {hasHtml && (
-                        <div className="message-html-toggle">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (renderedHtml[message.id]) {
-                                setRenderedHtml((prev) => ({ ...prev, [message.id]: false }));
-                              } else {
-                                void loadMessageHtml(message).then(() =>
-                                  setRenderedHtml((prev) => ({ ...prev, [message.id]: true })),
-                                );
-                              }
-                            }}
-                          >
-                            {showHtml ? "Show plain text" : "Show HTML"}
-                          </button>
-                        </div>
-                      )}
-                      {message.attachments.length > 0 && (
-                        <div className="attachment-strip">
+                        <span className="message-header-meta">
+                          <time dateTime={message.occurredAt}>
+                            {new Date(message.occurredAt).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}
+                          </time>
+                          <CaretDownIcon className="message-collapse-icon" size={14} aria-hidden="true" />
+                        </span>
+                      </button>
+                      {expanded && <div className="message-content">
+                        {showHtml && htmlBodies[message.id] ? (
+                          <div
+                            className="message-html"
+                            // Only server-verified approved outbound HTML is rendered.
+                            dangerouslySetInnerHTML={{ __html: htmlBodies[message.id] }}
+                          />
+                        ) : (
+                          <p>{message.textBody}</p>
+                        )}
+                        {hasHtml && (
+                          <div className="message-html-toggle">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (renderedHtml[message.id]) {
+                                  setRenderedHtml((prev) => ({ ...prev, [message.id]: false }));
+                                } else {
+                                  void loadMessageHtml(message).then(() =>
+                                    setRenderedHtml((prev) => ({ ...prev, [message.id]: true })),
+                                  );
+                                }
+                              }}
+                            >
+                              {showHtml ? "Show plain text" : "Show HTML"}
+                            </button>
+                          </div>
+                        )}
+                        {message.attachments.length > 0 && (
+                          <div className="attachment-strip">
                           {message.attachments.map((attachment) => {
                             const previewable = canPreview(attachment.mimeType) && attachment.canDownload;
                             return (
@@ -536,8 +569,9 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
                               </div>
                             );
                           })}
-                        </div>
-                      )}
+                          </div>
+                        )}
+                      </div>}
                     </article>
                   );
                 })}
@@ -566,27 +600,36 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
 
             <form className="composer" onSubmit={(event) => void sendReply(event)}>
               {notice && <div className="notice">{notice}</div>}
-              <div className="composer-topline">
-                <span>Reply from <strong>{detail.mailboxAddress}</strong></span>
-                <button type="button" onClick={() => void createDraft()} disabled={drafting}>
-                  <SparkleIcon size={15} weight="fill" /> {drafting ? "Drafting..." : "Draft with AI"}
-                </button>
-              </div>
-              <InputArea
-                aria-label="Reply"
-                placeholder={`Reply to ${detail.participantName || detail.participantAddress}...`}
-                value={reply}
-                onValueChange={(value) => {
-                  setReply(value);
-                  replyKey.current = null;
-                }}
-                rows={4}
-              />
-              <div className="composer-actions">
-                <span><SparkleIcon size={13} /> AI suggestions require your approval</span>
-                <Button type="submit" disabled={!reply.trim() || sending}>
-                  <PaperPlaneTiltIcon size={15} weight="fill" /> {sending ? "Sending" : "Send reply"}
-                </Button>
+              <div className="reply-sheet">
+                <div className="composer-topline">
+                  <span className="reply-label">Reply</span>
+                  <button type="button" onClick={() => void createDraft()} disabled={drafting}>
+                    <SparkleIcon size={15} weight="fill" /> {drafting ? "Drafting..." : "Draft with AI"}
+                  </button>
+                </div>
+                <div className="composer-envelope">
+                  <span>From</span><strong>{detail.mailboxAddress}</strong>
+                  <span>To</span>
+                  <strong>
+                    {detail.participantName ? `${detail.participantName} <${detail.participantAddress}>` : detail.participantAddress}
+                  </strong>
+                </div>
+                <InputArea
+                  aria-label="Reply"
+                  placeholder="Write your reply…"
+                  value={reply}
+                  onValueChange={(value) => {
+                    setReply(value);
+                    replyKey.current = null;
+                  }}
+                  rows={4}
+                />
+                <div className="composer-actions">
+                  <span><SparkleIcon size={13} /> AI suggestions require your approval</span>
+                  <Button type="submit" disabled={!reply.trim() || sending}>
+                    <PaperPlaneTiltIcon size={15} weight="fill" /> {sending ? "Sending" : "Send reply"}
+                  </Button>
+                </div>
               </div>
             </form>
           </>
