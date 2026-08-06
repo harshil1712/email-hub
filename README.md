@@ -2,9 +2,15 @@
 
 A unified inbox for product email addresses, built with React, TanStack Router, Kumo, Hono, Cloudflare Agents, D1, R2, Workers AI, and Email Service.
 
+Email Hub provides one shared workspace where authorized users manage email
+across multiple Product/Domain groups and mailbox addresses. Product/Domain is
+one organizational level, not separate Product and Domain hierarchies. It does
+not create a separate tenant or inbox for each user.
+
 ## What works
 
-- One `EmailAgent` instance per mailbox address
+- One mailbox-scoped `EmailAgent` ingress instance per mailbox address
+- One canonical `ThreadAgent` instance per email thread
 - Inbound email ingestion through Email Routing
 - Raw MIME storage in R2
 - Searchable thread and message metadata in D1
@@ -12,6 +18,12 @@ A unified inbox for product email addresses, built with React, TanStack Router, 
 - AI reply drafts using Workers AI
 - Human-approved replies through Email Service
 - Idempotent outbound reply requests
+- Worker-validated Cloudflare Access authentication
+- Audited outbound reply actions
+- Product/Domain and mailbox administration at `/admin` (create/edit, enable/disable, onboarding state, safe deletion)
+- Inbound routing and outbound sending gated on the owning Product/Domain's active and onboarding state
+- Inbound attachment extraction (bounded count/size limits, SHA-256 checksums, deterministic R2 storage) with authorized, thread-scoped download/preview endpoints
+- Deterministic React Email outbound HTML, rendered from the immutable approved payload and stored on the canonical message only after Email Service accepts the send
 
 Email sending is disabled by default.
 
@@ -26,11 +38,71 @@ npm run db:migrate:local
 npm run dev
 ```
 
-Workers AI uses a remote binding in local development. If Wrangler finds multiple accounts, set `CLOUDFLARE_ACCOUNT_ID` in your shell. Add an `EMAIL_SECRET` to `.dev.vars` for signed Agent reply routing:
+Workers AI uses a remote binding in local development. If Wrangler finds multiple accounts, set `CLOUDFLARE_ACCOUNT_ID` in your shell. Add an `EMAIL_SECRET` to `.env` for signed Agent reply routing:
 
 ```dotenv
 EMAIL_SECRET=replace-with-a-long-random-value
 ```
+
+Copy `.env.example` to `.env` and fill in the values. Locally only two
+settings are needed: `EMAIL_SECRET` for signed Agent reply routing and
+`AUTH_MODE=local` to enable the local authentication bypass. `.env` is
+git-ignored and must never be committed.
+
+```dotenv
+EMAIL_SECRET=replace-with-a-long-random-value
+AUTH_MODE=local
+```
+
+## Authentication
+
+Every `/api/*` route is protected. Requests are authenticated inside the Worker
+by verifying the Cloudflare Access JWT in the `Cf-Access-Jwt-Assertion` header
+with the `jose` library, binding the issuer to your Access team domain and the
+audience to your Access application AUD tag. The `Cf-Access-Authenticated-User-Email`
+header is never trusted on its own; identity comes only from the validated JWT.
+
+Authentication fails closed. Unauthenticated and unauthorized requests receive
+a non-2xx response and cannot read email, generate drafts, or send replies. This
+includes a missing or unknown `AUTH_MODE`, missing or malformed Access
+configuration (`ACCESS_TEAM_DOMAIN` / `ACCESS_AUD`), a missing token, or an
+invalid token. `/health` and the inbound email handler are not subject to this
+middleware.
+
+### Auth mode
+
+`AUTH_MODE` selects how requests are authenticated and is a required secret:
+
+- `AUTH_MODE=local` — enables an explicit local development bypass that
+  synthesizes an identity (`local-bypass` / `local@localhost`). It only succeeds
+  for loopback hosts (`localhost`, `127.0.0.1`, `[::1]`); requests from any other
+  host are denied. It requires no Access configuration, so it works in a bare
+  local environment.
+- `AUTH_MODE=access` — requires a valid Cloudflare Access JWT. This is the
+  production mode.
+- Missing or any other value — fails closed (`off`).
+
+Local development sets `AUTH_MODE=local` in `.env`. Production must set the
+`AUTH_MODE` secret to `access`:
+
+```bash
+npx wrangler secret put AUTH_MODE
+```
+
+### Access configuration
+
+The Access team domain and application AUD tag are non-secret Wrangler vars
+configured in `wrangler.jsonc` for deployment:
+
+```dotenv
+ACCESS_TEAM_DOMAIN=https://your-team.cloudflareaccess.com
+ACCESS_AUD=your-access-application-aud-tag
+```
+
+Successful outbound reply actions are recorded in the `audit_events` D1 table,
+including the authenticated actor's subject and email, the action, mailbox,
+thread, and message references, and an idempotency key so duplicate requests do
+not produce duplicate audit records.
 
 Test inbound mail locally:
 
@@ -40,17 +112,219 @@ curl -X POST \
   --data-binary @message.eml
 ```
 
+## API tokens, scopes, and the CLI
+
+In addition to the browser's Cloudflare Access path, `/api/*` accepts an
+`Authorization: Bearer eh_...` API token. When a valid Access assertion is
+present it wins (the browser path is unchanged); otherwise a token authenticates
+with the actor identity, scope, and Product/Domain + mailbox boundary stored on
+its D1 row — never from client-supplied fields. Authentication always fails
+closed.
+
+Tokens are high-entropy (`crypto.getRandomValues`), and only the SHA-256 hash
+plus a non-secret 12-char prefix are stored in D1. The plaintext secret is
+returned exactly once at creation and is never persisted or logged. Lookup uses
+the prefix, and hash comparison is constant-time so token prefixes cannot be
+timed. Tokens can be revoked; revocation is idempotent. `last_used_at` is
+updated on each successful use.
+
+### Scopes
+
+Every route maps to a required scope. Access identities (browser/operators)
+have full shared-workspace access; tokens hold only their granted scopes.
+
+| Scope | Routes |
+| --- | --- |
+| `threads:read` | list/search/read threads; message HTML and attachment download/preview |
+| `threads:write` | mark read/unread |
+| `draft:create` | ephemeral AI reply drafts |
+| `send:approve` | prepare a reply approval, confirm/send a prepared approval, or submit a direct send intent; inspect/resolve send intents |
+| `config:manage` | Product/Domain and mailbox administration (`/api/admin/*`) |
+| `tokens:manage` | create/list/revoke API tokens (`/api/tokens/*`) |
+| `audit:read` | reserved for a future audit-history read route |
+
+A token may be scoped to a Product/Domain and/or a specific mailbox; list/search
+and every thread-scoped route are confined to that boundary (a mailbox boundary
+must belong to the selected Product/Domain when both are supplied). A mailbox-only
+token sees only its owning Product/Domain summary, not every domain in the shared
+workspace. A bounded `config:manage` token can list/read/update/disable/delete
+only its allowed Product/Domain/mailbox and create only within its Product/Domain;
+a mailbox-scoped config token cannot create or delete Product/Domains or other
+mailboxes.
+
+A token can never mint another token with a broader scope, boundary, or lifetime
+than its own: a child token inherits any omitted boundary fields from the parent,
+must keep its scope set a subset of the parent's, and its expiry is clamped so it
+never outlives the parent. A Product/Domain-scoped parent can never mint a global
+child or a mailbox in another domain; a mailbox-scoped parent can mint only the
+same mailbox. Token creation/revocation is audited (never with secrets).
+
+### Bootstrap flow
+
+There is intentionally no way to mint the first token with a token. Create the
+initial token using an Access-authenticated operator (the browser session or an
+Access-protected request):
+
+```bash
+curl -X POST https://your-host/api/tokens \
+  -H "Cf-Access-Jwt-Assertion: <operator-jwt>" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"ci","scopes":["threads:read","send:approve"]}'
+```
+
+The response contains `secret` (shown once). Subsequent CLI/MCP automation uses
+that `eh_...` secret.
+
+### CLI
+
+The internal CLI (`npm run cli -- <command>`) reuses the same Hono API through
+the shared typed client. It reads `EMAIL_HUB_BASE_URL` and `EMAIL_HUB_TOKEN`
+(or `--base-url` / `--token`). It never prints the token except the one-time
+create response.
+
+```bash
+# config
+export EMAIL_HUB_BASE_URL=https://your-host
+export EMAIL_HUB_TOKEN=eh_...
+
+npm run cli -- product-domains list
+npm run cli -- mailboxes list
+npm run cli -- threads list
+npm run cli -- threads show <threadId>
+npm run cli -- search --q "retry strategy"
+npm run cli -- mark-read <threadId>
+npm run cli -- mark-unread <threadId>
+npm run cli -- draft <threadId> --based-on <contentRevision>
+npm run cli -- tokens list
+npm run cli -- tokens create --name ci --scopes threads:read,send:approve
+npm run cli -- tokens revoke <id>
+```
+
+`send` displays the exact thread/from/to/subject/body and requires an
+interactive terminal `y` (case-insensitive). There is no `--yes`/non-interactive
+bypass, and the idempotency key is a fresh `crypto.randomUUID`. Sending remains
+gated on `SEND_ENABLED` and the owning Product/Domain's sending/onboarding state.
+
+Run the CLI tests with `npm test`; the CLI and shared client are also covered by
+`npm run typecheck`.
+
+### Model Context Protocol (MCP) server
+
+Email Hub exposes a stateless Streamable-HTTP MCP server at `/mcp` in the same
+Worker, built with `createMcpHandler` from `agents/mcp/server` and the SDK v2
+`@modelcontextprotocol/server`. One fresh server is created per request; there
+is no `McpAgent`/SDK v1. `/mcp` is served before static assets
+(`run_worker_first`).
+
+Authentication is **only** via an existing `eh_` bearer token. A missing or
+invalid token is rejected with `401` before any protocol handling; the token is
+never logged or returned. The token's derived actor, scopes, and
+Product/Domain + mailbox boundary control both tool visibility and every tool
+call (the boundary is re-enforced by the Hono API the tools call through).
+
+Tools (registered only when the token holds the required scope):
+
+| Tool | Scope | Effect |
+| --- | --- | --- |
+| `email.list_product_domains` | `threads:read` | List Product/Domain groups |
+| `email.list_mailboxes` | `threads:read` | List mailboxes (bounded) |
+| `email.list_threads` | `threads:read` | List threads (bounded) |
+| `email.search_threads` | `threads:read` | Search threads (bounded) |
+| `email.read_thread` | `threads:read` | Read a thread's bounded detail |
+| `email.mark_read` | `threads:write` | Mark a thread read |
+| `email.mark_unread` | `threads:write` | Mark a thread unread |
+| `email.draft_reply` | `draft:create` | Ephemeral AI draft (never sent/persisted) |
+| `email.prepare_reply` | `send:approve` | Prepare a reply approval (no send) |
+| `email.confirm_send` | `send:approve` | **Send** a prepared approval (destructive) |
+
+Connect with:
+
+```bash
+# in an MCP client
+"email-hub": {
+  "type": "http",
+  "url": "https://your-host/mcp",
+  "headers": { "Authorization": "Bearer eh_..." }
+}
+```
+
+`email.confirm_send` is annotated destructive and **must not** be invoked unless
+a human has explicitly confirmed the exact prepared payload. There is **no**
+one-step MCP send tool; an MCP model can prepare, but only the separate
+`email.confirm_send` tool sends.
+
+#### Two-phase send approval
+
+`email.prepare_reply` validates the current revision/latest message,
+deterministically renders the React Email HTML, hashes and writes the immutable
+exact payload snapshot to R2, creates an `approved` send intent in the
+ThreadAgent's SQLite, and projects/audits it. It returns an approval (intent) id,
+an exact from/to/subject/text preview, and an expiry. It **never** calls Email
+Service and creates no canonical message.
+
+`email.confirm_send` accepts only that approval id, re-checks caller scope and
+thread boundary and the intent state, then transitions `approved → submitting`
+and sends the exact persisted snapshot. It re-verifies the snapshot SHA-256 hash
+and the content revision/latest message before the external call, preserves
+idempotency, and reuses the existing accepted/uncertain handling. Double
+confirmation never duplicates (an `accepted` intent returns the same result; a
+`submitting` intent returns a conflict).
+
+Prepared approvals expire after 15 minutes; an expired approval cannot send and
+is marked failed/cancelled without any Email Service call. `prepare_reply` and
+`confirm_send` audit their actor without persisting body content. AI drafts are
+never persisted; there is no autonomous sending.
+
 ## Cloudflare setup
 
 1. Create a D1 database and replace the placeholder `database_id` in `wrangler.jsonc`.
 2. Create the `email-hub-objects` R2 bucket.
-3. Replace the example mailbox addresses in the migration and `send_email` binding.
-4. Onboard each domain in Cloudflare Email Sending and Email Routing.
-5. Route each mailbox address to this Worker.
-6. Set `EMAIL_SECRET` with `npx wrangler secret put EMAIL_SECRET`.
-7. Apply remote migrations with `npm run db:migrate:remote`.
-8. Add a custom domain, protect it with Cloudflare Access, and keep `workers_dev` and preview URLs disabled.
-9. Set `SEND_ENABLED` to `true` only after authentication and routing are configured.
+3. Create the `email-hub-messages` AI Search instance (see below).
+4. Replace the example mailbox addresses in the migration and `send_email` binding. New
+   mailboxes are added at `/admin`; each address must also be listed in the `send_email`
+   `allowed_sender_addresses` binding before Email Service will send from it.
+5. Onboard each domain in Cloudflare Email Sending and Email Routing.
+6. Route each mailbox address to this Worker.
+7. Subscribe the Email Sending lifecycle queue (`email-hub-email-events`) to each
+   sending domain so delivery events reach the Worker's `queue` handler.
+8. Set `EMAIL_SECRET` with `npx wrangler secret put EMAIL_SECRET`.
+9. Set the `AUTH_MODE` secret to `access` with `npx wrangler secret put AUTH_MODE`.
+10. Apply remote migrations with `npm run db:migrate:remote`.
+11. Add a custom domain, protect it with Cloudflare Access, and keep `workers_dev` and preview URLs disabled.
+12. Configure `ACCESS_TEAM_DOMAIN` and `ACCESS_AUD` for the Cloudflare Access application.
+13. Set `SEND_ENABLED` to `true` only after authentication and routing are configured.
+
+### AI Search provisioning
+
+Full-body hybrid search is eventual and remote-only. AI Search does not run
+locally, so the Worker never depends on it: canonical inbound/outbound and D1
+metadata search work regardless of its availability. When the AI Search
+instance is missing, `/api/search` returns metadata results with
+`fullBodyAvailable:false` and search outbox items remain pending for
+reconciliation, so nothing is lost.
+
+The Worker binds the `default` AI Search namespace to `env.AI_SEARCH` and looks
+up the instance named by the `AI_SEARCH_INSTANCE` var (`email-hub-messages`).
+The instance must be created explicitly once (the Worker never creates it
+silently). Create it in the Cloudflare dashboard (AI Search → Create instance →
+`email-hub-messages`) or with Wrangler. The Worker uploads normalized search
+documents through the Items API, so the instance should use built-in storage
+(no external data source):
+
+```bash
+npx wrangler ai-search create email-hub-messages --type builtin
+```
+
+To test retrieval once indexed:
+
+```bash
+npx wrangler ai-search search email-hub-messages --query "account question"
+```
+
+Because AI Search is remote-only, `wrangler dev` proxies to the deployed
+instance (the `ai_search_namespaces.remote: true` binding). Local-only
+development sees metadata search with `fullBodyAvailable:false` until an
+instance is provisioned.
 
 ## Commands
 
@@ -64,6 +338,20 @@ npm run deploy
 
 ## Current scope
 
-This is an MVP. It intentionally omits mailbox provisioning, attachment extraction, delivery-event subscriptions, team assignment, and autonomous replies.
+This is an MVP. Mailbox configuration now works through the `/admin` Product/Domain
+and mailbox management UI. Inbound attachments are extracted with bounded
+limits, checksums, and authorized download/preview endpoints; plain text remains
+the default message view. Outbound replies are rendered to HTML with React Email
+from the immutable approved payload; the plain-text alternative is always sent
+alongside. Still intentionally omitted: outbound attachment uploads/composer UI,
+inbound HTML sanitization/rendering (received HTML is never rendered), delivery-event
+subscriptions, team assignment, and autonomous replies.
+
+Canonical normalized messages and approved send intents live in custom SQLite
+tables owned by one base Agents SDK instance per thread. A mailbox ingress Agent
+handles unsigned or unresolved inbound mail, while D1 provides the global
+directory, routing metadata, audit records, and bounded read projections. Legacy
+D1 message rows remain only as migration/rollback compatibility data. See
+[`ARCHITECTURE.md`](./ARCHITECTURE.md).
 
 See [`ROADMAP.md`](./ROADMAP.md) for the prioritized implementation backlog.

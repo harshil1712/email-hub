@@ -1,41 +1,76 @@
 # Email Hub Roadmap
 
-## Current MVP
+## Implemented core
 
 - Unified inbox across product mailboxes
-- One Email Agent per mailbox
+- One mailbox ingress Agent per mailbox and one canonical ThreadAgent per thread
 - Inbound email ingestion
-- D1 thread and message metadata
+- Canonical normalized messages in ThreadAgent SQLite
+- D1 thread directory, routing metadata, audit records, and bounded projections
 - Raw MIME storage in R2
 - AI-generated reply drafts
 - Human-approved outbound replies
 - Responsive desktop and mobile interface
 
+The bullets above describe the current implementation. Legacy D1 message rows
+are retained only for migration and rollback compatibility. See
+`ARCHITECTURE.md`.
+
 ## Launch Blockers
+
+### Thread Agent storage architecture
+
+- [x] Replace mailbox-scoped message ownership with one base Agents SDK instance per thread, while retaining a mailbox-scoped ingress Agent for unsigned or unresolved inbound mail.
+- [x] Store canonical normalized messages in custom thread Agent SQLite tables.
+- [x] Keep D1 for the thread directory, routing metadata, bounded list projections, and audit records rather than canonical message bodies.
+- [x] Implement a custom resolver that composes secure signed-reply routing with a mailbox ingress fallback; the ingress Agent performs mailbox-scoped `Message-ID`, `In-Reply-To`, and `References` resolution.
+- [x] Keep generated drafts ephemeral; persist only human-approved outbound send intents, and create an actual outbound message after Email Service accepts the send.
+- [x] Add versioned projection outboxes and reconciliation across R2, Agent SQLite, D1, and Email Service.
+- [x] Implement and validate D1 metadata search plus AI Search over normalized R2 documents.
+- [x] Add an idempotent, resumable legacy-D1-to-ThreadAgent backfill with verification and rollback compatibility.
+
+Complete when thread Agents own canonical message state, global inbox queries do
+not fan out across Agents, and retries cannot lose, duplicate, or misroute mail.
+
+**Status: Complete in code.** Production rollout still requires applying the
+numbered migrations and running/verifying the resumable backfill before legacy
+D1 compatibility rows can be retired after a rollback window.
 
 ### Authentication and authorization
 
-- Verify Cloudflare Access identity inside the Worker.
-- Restrict every mailbox, thread, draft, and send operation to authorized users.
-- Add an audit record for outbound email actions.
+- [x] Verify Cloudflare Access identity inside the Worker.
+- [x] Restrict every mailbox, thread, draft, and send operation to authorized users.
+- [x] Add an audit record for outbound email actions.
 
 Complete when unauthenticated and unauthorized requests cannot read email, generate drafts, or send replies.
 
+**Status: Complete.** Production validates Cloudflare Access JWTs and fails closed. Local development provides an explicit loopback-only bypass, and successful outbound replies are audited idempotently.
+
 ### Mailbox provisioning
 
-- Add and disable mailboxes from the application.
+- [x] Manage Product/Domain and child mailboxes from the application.
+- [x] Enable/disable Product/Domains and mailboxes from the UI.
+- [x] Track routing and sending onboarding plus SPF/DKIM/DMARC verification state.
+- [x] Enforce parent Product/Domain `active` + `routingOnboarded` for inbound and `active` + `sendingOnboarded` for outbound.
+- [x] Audit every create/update/enable/disable/delete configuration action.
+- [x] Delete only empty Product/Domains or mailboxes; refuse (409) with email data present.
 - Create or document the required Email Routing rule.
-- Validate that sending and routing domains are onboarded.
-- Replace migration-based mailbox configuration.
+- Validate that sending and routing domains are onboarded (surfaced by the admin UI; the runtime `send_email` binding allow-list remains external).
 
-Complete when a mailbox can be connected without editing SQL or source code.
+**Status: In progress.** Product/Domain and mailbox CRUD, enable/disable, audit, and
+safe-deletion are implemented behind `/admin`. Connecting a brand-new mailbox still
+requires adding its address to the Worker's `send_email` `allowed_sender_addresses`
+binding (a Cloudflare provisioning constraint that the application cannot manage from
+D1), then marking the owning Product/Domain as routing/sending onboarded in the UI.
 
 ### Attachments
 
-- Extract attachment metadata during ingestion.
-- Store attachment bodies in R2.
-- Add authorized download endpoints.
-- Render safe attachment previews and downloads.
+- [x] Extract attachment metadata during ingestion (bounded count/size limits, SHA-256 checksums, safe extraction-error categories).
+- [x] Store attachment bodies in R2 with deterministic, immutable keys before Agent commit.
+- [x] Add authorized, thread/mailbox-scoped download and preview endpoints (nosniff/CSP, octet-stream for active/unknown types, audit without content).
+- [x] Render safe attachment previews (PNG/JPEG/GIF/WebP/PDF allowlist) and downloads with responsive attachment UI.
+- [ ] Outbound attachment uploads / composer UI (payload metadata + checksum resolution machinery is in place; UI deferred).
+- [ ] Inbound HTML sanitization and rendering (postal-mime stays the parser; received HTML is never rendered until a rigorously tested sanitizer is wired).
 
 Complete when inbound attachments can be viewed without exposing raw R2 objects.
 
@@ -47,14 +82,37 @@ Complete when inbound attachments can be viewed without exposing raw R2 objects.
 
 Complete when every outbound recipient has an accurate final or pending status.
 
+**External event subscription requirement:** the Worker consumes the
+`email-hub-email-events` queue, but the queue must be subscribed to Email
+Sending events **per sending domain**. In the Cloudflare dashboard, for each
+enabled sending domain (zone apex or verified sending subdomain), create a
+Queues subscription to `email-hub-email-events` and select all six event types
+(`message.delivered`, `message.deferred`, `message.bounced`, `message.failed`,
+`message.rejected`, `message.complained`). Without this per-domain subscription,
+delivery tracking for that domain will not be populated.
+
 ### Reliable ingestion and sending
 
-- Make D1 writes batch-safe where possible.
-- Clean up orphaned R2 objects after failed ingestion.
-- Reconcile outbound messages left in an uncertain pending state.
-- Add duplicate-delivery and failure-recovery integration tests.
+- [x] Make thread Agent writes and D1 projection updates retry-safe.
+- [x] Reconcile outbound messages left in an uncertain pending state.
+- [x] Add duplicate-delivery and failure-recovery tests.
+- Add safe bounded R2 raw-object recovery/cleanup with a retention grace period and a definitive D1 object-key check.
 
 Complete when retries cannot create duplicate messages or silently lose mail.
+
+**Recovery semantics (implemented):** a global D1 `send_intent_projection` lets
+operators and scheduled reconciliation identify stuck `submitting`/`uncertain`
+intents without waking every ThreadAgent. Canonical intents stay in ThreadAgent
+SQLite. Operator APIs resolve an uncertain intent by `cancel` (abandon, never
+send), `reconcileAccepted` (repair-forward a post-accept uncertain whose provider
+message id is known, without resending), or `resubmit` (re-approve and resend the
+exact persisted immutable payload — only when the provider has NOT confirmed
+acceptance, to avoid duplicates). These are audited, explicit operator actions
+and are NEVER triggered automatically by cron. Cron only repairs the safe subset:
+stale `submitting` intents become `uncertain` (crash recovery) and uncertain
+intents are surfaced/logged. Inbound raw R2 recovery is bounded and conservative:
+stale pending receipts are re-dispatched idempotently from the immutable raw
+object, and orphans are surfaced rather than deleted while fresh or uncertain.
 
 ## Inbox Features
 
@@ -64,15 +122,15 @@ Complete when retries cannot create duplicate messages or silently lose mail.
 - Add pagination and full-text search.
 - Support CC, BCC, and multiple participants.
 - Improve RFC email threading with `References` handling.
-- Show HTML email safely after sanitization.
+- Show HTML email safely after sanitization. Outbound replies already render app-controlled React Email HTML from the immutable approved payload; inbound received HTML remains untrusted and is not rendered until a rigorously tested sanitizer is added (React Email is never an inbound parser or sanitizer).
 - Add empty, offline, and error recovery states.
 
 ## AI Features
 
 - Generate thread summaries from the full conversation.
 - Classify intent, urgency, and sentiment.
-- Add product-specific instructions and tone.
-- Search product documentation when drafting replies.
+- Add Product/Domain-specific instructions and tone.
+- Search Product/Domain documentation when drafting replies.
 - Show sources used to create a draft.
 - Add draft feedback and evaluation tracking.
 - Detect prompt injection and sensitive-data requests.
@@ -80,6 +138,10 @@ Complete when retries cannot create duplicate messages or silently lose mail.
 AI-generated email must continue to require human approval until a narrowly scoped automation policy is implemented.
 
 ## Team Features
+
+These features apply to collaborators inside the shared workspace. Authorized
+users manage email across multiple Product/Domain groups and mailboxes together;
+separate per-user tenants and tenant provisioning are out of scope.
 
 - Assign threads to team members.
 - Add internal notes and mentions.
@@ -97,12 +159,18 @@ AI-generated email must continue to require human approval until a narrowly scop
 
 ## Developer Interfaces
 
-- Add a CLI for listing, reading, drafting, and sending email.
-- Add scoped API tokens for automation.
-- Add an MCP server with approval-backed send tools.
-- Publish a typed API client.
+- [x] Add scoped API tokens for automation (high-entropy, SHA-256-hashed in D1, Product/Domain + mailbox boundaries, constant-time verification).
+- [x] Publish a typed API client (dependency-light, shared by the CLI and MCP server).
+- [x] Add a CLI for listing, reading, drafting, and sending email (approval-gated, no non-interactive bypass).
+- [x] Add an MCP server with approval-backed send tools (stateless Streamable HTTP at `/mcp`, `createMcpHandler` + SDK v2, bearer-token auth, scope/boundary-enforced tools).
 
-The CLI and MCP server should use the existing Hono API rather than implementing separate email logic.
+The CLI and MCP server use the existing Hono API rather than implementing separate
+email logic. The MCP server serves the ten tools in the README table; every tool
+reuses the shared typed client through an internal fetch into the Hono app (no
+external self-fetch/service binding). The two-phase approval pattern
+(`email.prepare_reply` → `email.confirm_send`) reuses the canonical ThreadAgent
+send-intent machinery; `email.confirm_send` is destructive and requires explicit
+human confirmation. Prepared approvals expire after 15 minutes.
 
 ## Deferred
 
@@ -110,6 +178,7 @@ The CLI and MCP server should use the existing Hono API rather than implementing
 - Marketing or bulk email campaigns
 - CRM functionality
 - External email providers and IMAP synchronization
-- Dedicated Thread Agents or Think sessions
+- Per-user tenants and tenant provisioning
+- Think sessions unless a concrete feature requires Think's chat lifecycle
 
 These should only be added after the core inbox is secure and reliable.

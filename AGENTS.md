@@ -4,7 +4,15 @@
 
 Email Hub is a unified inbox for product email addresses built on Cloudflare.
 
-Review `ROADMAP.md` before starting feature work so implementation follows the documented priorities and scope.
+It has one shared operational workspace for authorized users rather than one
+tenant per user. Its core purpose is to centralize email across many
+Product/Domain groups and mailbox addresses. Product/Domain is one combined
+organizational level, not separate Product and Domain hierarchies. Treat these
+as first-class organizational and routing boundaries, not as user tenants. Do
+not introduce per-user tenant provisioning or cross-tenant abstractions without
+an explicit product requirement.
+
+Review `ARCHITECTURE.md` and `ROADMAP.md` before starting feature work so implementation follows the documented architecture, priorities, and scope.
 
 Core stack:
 
@@ -13,7 +21,7 @@ Core stack:
 - Hono
 - Cloudflare Agents SDK
 - Cloudflare Email Service
-- D1 with Drizzle ORM
+- D1 with Drizzle ORM for workspace metadata and global projections
 - R2 for raw email
 - Workers AI for reply drafts
 - Vite, Wrangler, TypeScript, and Vitest
@@ -42,7 +50,7 @@ src/
   routes/                TanStack file-based routes
 worker/
   db/schema.ts           Drizzle schema
-  email-agent.ts         One Agent instance per mailbox
+  email-agent.ts         Current mailbox Agent; see ARCHITECTURE.md for target design
   email-utils.ts         Deterministic email helpers
   index.ts               Hono API and Worker handlers
 migrations/              D1 migrations and development seed data
@@ -55,10 +63,12 @@ wrangler.jsonc           Cloudflare bindings and deployment configuration
 - Keep the application in one Worker unless a concrete scaling need requires separation.
 - Hono handles HTTP requests through `fetch()`.
 - Incoming email enters through the Worker's `email()` handler and `routeAgentEmail()`.
-- Use one `EmailAgent` instance per mailbox local part, such as `support`.
-- D1 is the queryable source of truth for mailboxes, threads, and message metadata.
+- The target design uses one base Agents SDK instance per email thread, with custom SQLite tables for canonical normalized messages and thread-local coordination. A mailbox-scoped ingress Agent handles unsigned or unresolved inbound mail.
+- Use a custom `EmailResolver` composed after secure signed-reply resolution: verified replies may route to a thread Agent, while all other enabled-mailbox traffic routes through the mailbox ingress Agent. Never trust unsigned Agent routing headers.
+- D1 stores shared workspace, Product/Domain, and mailbox configuration, plus the thread directory, routing metadata, audit records, and bounded global projections; it is not the canonical message-body store.
 - R2 stores raw MIME and future attachment data.
-- Agent state is for mailbox coordination, not a duplicate inbox database.
+- Keep domain email records in custom Agent SQLite tables rather than generic Think Session messages.
+- AI-generated drafts are ephemeral. Persist an exact human-approved outbound send intent for idempotent delivery, and add an outbound message to the canonical conversation only after Email Service accepts it.
 - Keep AI drafts human-approved. Do not add autonomous sending without an explicit requirement.
 - Prefer Cloudflare bindings over REST calls from Workers.
 
@@ -76,7 +86,7 @@ Primary documentation:
 
 When changing `wrangler.jsonc`, run `npm run cf-typegen`. Do not manually define or weaken the generated `Env` type.
 
-Use a current compatibility date and keep `nodejs_compat` enabled. Store secrets with Wrangler or `.dev.vars`; never commit them.
+Use a current compatibility date and keep `nodejs_compat` enabled. Store secrets with Wrangler or `.env`; never commit them.
 
 ## Generated Files
 
@@ -93,8 +103,9 @@ Generate the route tree with `npm run typecheck` or `npm run build`. Generate Wo
 - Treat sender addresses, subjects, bodies, HTML, headers, links, and attachments as untrusted input.
 - Read an inbound raw email stream only once.
 - Preserve the full raw message in R2 before downstream processing.
-- Keep D1 message bodies bounded below D1 row limits.
+- Keep normalized message bodies bounded within thread Agent SQLite and retain raw MIME in R2 for reconstruction.
 - Scope `Message-ID` and `In-Reply-To` lookups to the current mailbox.
+- Treat `References` and unsigned routing headers as untrusted hints; only signed Agent routing metadata may directly identify an Agent instance.
 - Use deterministic deduplication keys for inbound messages.
 - Require stable idempotency keys for outbound messages and retain them across retries.
 - Sign Agent routing headers with `EMAIL_SECRET`.
@@ -102,12 +113,20 @@ Generate the route tree with `npm run typecheck` or `npm run build`. Generate Wo
 - Do not enable `SEND_ENABLED` until authentication, Email Routing, and sending domains are configured.
 - Keep `workers_dev` and preview URLs disabled so Cloudflare Access cannot be bypassed.
 
+## Outbound HTML and attachments
+
+- React Email renders ONLY outbound HTML from the immutable approved send payload, deterministically and before serialization so the exact HTML is part of the idempotency hash. It is never an inbound parser or an inbound HTML sanitizer; postal-mime remains the inbound parser.
+- Received inbound HTML stays untrusted and is not rendered until a rigorously tested sanitizer is wired.
+- Attachment bytes live in R2, never in ThreadAgent SQLite. Extraction applies bounded count/per-file/total limits and records SHA-256 checksums and safe extraction-error categories.
+- Downloads always pass through an authenticated, thread/mailbox-authorized endpoint that verifies attachment ownership before returning an R2 pointer; never expose raw R2 URLs. Use nosniff/CSP, sanitize filenames, and serve active/unknown types as `application/octet-stream`. Inline preview is limited to an explicit PNG/JPEG/GIF/WebP/PDF allowlist.
+
 ## Database Changes
 
 - Add a new numbered migration; never modify an applied production migration.
 - Keep `worker/db/schema.ts` synchronized with migrations.
 - Preserve mailbox boundaries in every query.
-- Design R2 and D1 writes to be retry-safe because they do not share a transaction.
+- Version custom Agent SQLite schemas and make upgrades safe for existing instances.
+- Design R2, Agent SQLite, D1, and Email Service operations to be retry-safe because they do not share a transaction.
 - Use cryptographically secure IDs through `crypto.randomUUID()`.
 
 ## Frontend Guidelines
