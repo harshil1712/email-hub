@@ -2,6 +2,8 @@ import type {
   AdminMailbox,
   AdminProductDomain,
   AdminProductDomainDetail,
+  ComposeInput,
+  ComposeResult,
   DraftResponse,
   MailboxInput,
   MailboxSummary,
@@ -184,6 +186,11 @@ export class EmailHubClient {
     return this.request("POST", `/api/threads/${encodeURIComponent(threadId)}/send`, {
       body: input,
     });
+  }
+
+  /** Sends the first approved message in a new provisional conversation. */
+  async compose(input: ComposeInput): Promise<ComposeResult> {
+    return this.request("POST", "/api/compose", { body: input });
   }
 
   /**

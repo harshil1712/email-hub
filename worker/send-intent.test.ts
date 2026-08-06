@@ -3,10 +3,12 @@ import { describe, expect, it } from "vitest";
 import {
   approvalIsExpired,
   buildReplyPayload,
+  canSubmitInitialMessage,
   canResubmitUncertain,
   canTransitionIntent,
   decideConfirmSend,
   isSendContextCurrent,
+  outboundSubject,
   payloadObjectKey,
   SEND_APPROVAL_TTL_SECONDS,
   SEND_INTENT_STATES,
@@ -14,6 +16,20 @@ import {
   serializePayloadTextOnly,
 } from "./send-intent";
 import { sha256 } from "./email-utils";
+
+describe("outbound subject", () => {
+  it("keeps a new-message subject direct and prefixes replies", () => {
+    expect(outboundSubject("Account question", true)).toBe("Account question");
+    expect(outboundSubject("Account question", false)).toBe("Re: Account question");
+    expect(outboundSubject("   ", true)).toBe("No subject");
+  });
+
+  it("allows initial sends only for empty threads or idempotent replays", () => {
+    expect(canSubmitInitialMessage(0, false)).toBe(true);
+    expect(canSubmitInitialMessage(1, false)).toBe(false);
+    expect(canSubmitInitialMessage(1, true)).toBe(true);
+  });
+});
 
 describe("send-intent state transitions", () => {
   it("allows approved -> submitting -> accepted", () => {

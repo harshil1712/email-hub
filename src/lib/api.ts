@@ -75,11 +75,23 @@ export interface ReplyInput {
   latestMessageId?: string | null;
 }
 
+export interface ComposeInput {
+  mailboxId: string;
+  to: string;
+  subject: string;
+  body: string;
+  idempotencyKey: string;
+}
+
 export interface SendIntentResult {
   status: "accepted";
   messageId: string;
   providerMessageId: string;
   contentRevision: number;
+}
+
+export interface ComposeResult extends SendIntentResult {
+  threadId: string;
 }
 
 /** Two-phase approval, phase one result. `intentId` is the approval id. */

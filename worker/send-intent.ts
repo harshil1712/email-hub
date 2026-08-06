@@ -132,6 +132,17 @@ export function buildReplyPayload(input: {
   };
 }
 
+/** Subject used for either a new outbound conversation or an existing-thread reply. */
+export function outboundSubject(subject: string, initialMessage: boolean): string {
+  const normalized = subject.trim() || "No subject";
+  return initialMessage ? normalized : `Re: ${normalized}`;
+}
+
+/** A first-message command may only target an empty thread, except for replay. */
+export function canSubmitInitialMessage(messageCount: number, hasExistingIntent: boolean): boolean {
+  return messageCount === 0 || hasExistingIntent;
+}
+
 /** Canonical serialization of the payload in fixed key order. */
 export function serializePayload(payload: SendIntentPayload): string {
   return JSON.stringify(payload);

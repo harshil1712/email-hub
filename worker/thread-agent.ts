@@ -74,11 +74,13 @@ import { renderReplyHtml, payloadHasHtml } from "./outbound-html";
 import { classifyDeliveryEvent, shouldApplyDeliveryEvent } from "./delivery";
 import {
   buildReplyPayload,
+  canSubmitInitialMessage,
   canResubmitUncertain,
   canTransitionIntent,
   decideConfirmSend,
   isSendContextCurrent,
   payloadObjectKey,
+  outboundSubject,
   SEND_APPROVAL_TTL_SECONDS,
   serializePayload,
   serializePayloadTextOnly,
@@ -271,6 +273,35 @@ export class ThreadAgent extends Agent<Env> {
       input.participantName,
       input.participantAddress,
     );
+  }
+
+  /** Initializes an empty outbound thread without creating a canonical message. */
+  @callable()
+  initializeProvisionalThread(input: {
+    mailboxId: string;
+    subject: string;
+    participantAddress: string;
+  }): { contentRevision: number } {
+    this.ensureSchema();
+    this.initializeThreadState({
+      mailboxId: input.mailboxId,
+      subject: input.subject,
+      participantName: null,
+      participantAddress: normalizeMailboxAddress(input.participantAddress),
+    });
+    const state = this.getThreadState();
+    if (
+      !state ||
+      state.mailbox_id !== input.mailboxId ||
+      state.subject !== normalizeSubject(input.subject) ||
+      state.participant_address !== normalizeMailboxAddress(input.participantAddress)
+    ) {
+      throw new Error("Thread identity conflict");
+    }
+    if (state.message_count === 0 && state.unread !== 0) {
+      this.ctx.storage.sql.exec("UPDATE thread_state SET unread = 0 WHERE thread_id = ?", this.name);
+    }
+    return { contentRevision: state.content_revision };
   }
 
   private canonicalMessageCount(): number {
@@ -1587,6 +1618,7 @@ export class ThreadAgent extends Agent<Env> {
     basedOnContentRevision: number;
     latestMessageId?: string | null;
     actor: { subject: string; email: string };
+    initialMessage?: boolean;
   }): Promise<{
     status: "accepted";
     messageId: string;
@@ -1600,16 +1632,16 @@ export class ThreadAgent extends Agent<Env> {
 
     const state = this.getThreadState();
     if (!state) throw new Error("Thread not found");
-    if (input.basedOnContentRevision !== state.content_revision) {
-      throw this.sendIntentError("stale");
-    }
-
     const mailbox = await this.loadMailbox(state.mailbox_id, true);
     // A disabled or unknown mailbox must not send (403). The mailbox is the
     // sending boundary; this is distinct from a missing thread.
     if (!mailbox) throw this.sendIntentError("disabled");
 
-    const subject = normalizeSubject(state.subject) ? `Re: ${normalizeSubject(state.subject)}` : "Re:";
+    const existing = this.getSendIntent(input.idempotencyKey);
+    if (input.initialMessage && !canSubmitInitialMessage(state.message_count, existing !== null)) {
+      throw this.sendIntentError("stale");
+    }
+    const subject = outboundSubject(normalizeSubject(state.subject), input.initialMessage === true);
     const basePayload = buildReplyPayload({
       from: { email: mailbox.email, name: mailbox.name },
       to: state.participant_address,
@@ -1630,14 +1662,17 @@ export class ThreadAgent extends Agent<Env> {
     });
     const payload: SendIntentPayload = { ...basePayload, html: renderedHtml };
 
-    // New-format serialization (includes html) and legacy text-only form.
+    // New-format serialization (includes html) and legacy text-only form. The
+    // accepted-intent replay check intentionally precedes optimistic revision
+    // validation: a lost HTTP response must replay safely after the accepted
+    // message has advanced the thread revision. New submissions are still
+    // revalidated transactionally below before the external call.
     const serialized = serializePayload(payload);
     const payloadHash = await sha256(new TextEncoder().encode(serialized));
     const serializedTextOnly = serializePayloadTextOnly(payload);
     const payloadHashTextOnly = await sha256(new TextEncoder().encode(serializedTextOnly));
     const bodyHash = await sha256(new TextEncoder().encode(input.body));
 
-    const existing = this.getSendIntent(input.idempotencyKey);
     // True when an existing persisted intent predates React Email (its
     // payload_hash is the legacy text-only hash). We recognize the same approved
     // text as idempotent but resend text-only, never re-render or mutate the
@@ -1763,7 +1798,7 @@ export class ThreadAgent extends Agent<Env> {
     try {
       sent = await this.sendEmail({
         binding: this.env.EMAIL,
-        to: revalidatedState.participant_address,
+        to: payload.to,
         from: { email: mailbox.email, name: mailbox.name },
         replyTo: mailbox.email,
         subject,
@@ -1933,13 +1968,16 @@ export class ThreadAgent extends Agent<Env> {
             createdAt: occurredAt,
           } satisfies OutboundRouteProjectionPayload),
         );
+        const auditAction = (this.getThreadState()?.message_count ?? revalidatedState.message_count) === 0
+          ? "message.sent"
+          : "reply.sent";
         this.insertProjectionOutbox(
           PROJECTION_KIND_AUDIT,
-          `audit:${revalidatedState.mailbox_id}:reply.sent:${idempotencyKey}`,
+          `audit:${revalidatedState.mailbox_id}:${auditAction}:${idempotencyKey}`,
           JSON.stringify({
             actorSubject: actor.subject,
             actorEmail: actor.email,
-            action: "reply.sent",
+            action: auditAction,
             mailboxId: revalidatedState.mailbox_id,
             threadId: this.name,
             canonicalMessageId: message.id,
@@ -2685,13 +2723,16 @@ export class ThreadAgent extends Agent<Env> {
             createdAt: input.occurredAt,
           } satisfies OutboundRouteProjectionPayload),
         );
+        const auditAction = (this.getThreadState()?.message_count ?? state.message_count) === 0
+          ? "message.sent"
+          : "reply.sent";
         this.insertProjectionOutbox(
           PROJECTION_KIND_AUDIT,
-          `audit:${state.mailbox_id}:reply.sent:${input.intent.idempotency_key}`,
+          `audit:${state.mailbox_id}:${auditAction}:${input.intent.idempotency_key}`,
           JSON.stringify({
             actorSubject: input.actor.subject,
             actorEmail: input.actor.email,
-            action: "reply.sent",
+            action: auditAction,
             mailboxId: state.mailbox_id,
             threadId: this.name,
             canonicalMessageId: message.id,

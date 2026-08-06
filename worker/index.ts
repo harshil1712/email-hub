@@ -5,7 +5,7 @@ import { drizzle } from "drizzle-orm/d1";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 
-import type { DraftResponse, MailboxSummary, ProductDomainSummary, SearchResponse, SearchResult, ThreadDetail, ThreadSummary } from "../src/lib/api";
+import type { ComposeResult, DraftResponse, MailboxSummary, ProductDomainSummary, SearchResponse, SearchResult, ThreadDetail, ThreadSummary } from "../src/lib/api";
 import { createAdminRouter } from "./admin";
 import { type AccessIdentity } from "./auth";
 import {
@@ -25,7 +25,7 @@ import { mailboxes, deliveryEventReceipts, inboundObjects, auditEvents, outbound
 import { EmailAgent } from "./email-agent";
 import { createEmailResolver } from "./email-resolver";
 import { classifyDeliveryEvent, parseEmailSendingEvent, shouldProcessDeliveryEvent } from "./delivery";
-import { normalizeMailboxAddress, sha256 } from "./email-utils";
+import { normalizeMailboxAddress, normalizeSubject, sha256 } from "./email-utils";
 import {
   buildMetadataSearchConditions,
   combineConditions,
@@ -155,6 +155,7 @@ app.get("/api/threads", async (context) => {
   const productDomainId = context.req.query("productDomain");
 
   const conditions = tokenBoundaryConditions(auth);
+  conditions.push(sql`${threads.messageCount} > 0`);
   if (mailboxId) conditions.push(eq(threads.mailboxId, mailboxId));
   if (productDomainId) {
     conditions.push(
@@ -214,6 +215,7 @@ app.get("/api/search", async (context) => {
     mailboxId: mailbox,
     cursor: parsedCursor,
   });
+  conditions.push(sql`${threads.messageCount} > 0`);
   // Confine a token's search to its Product/Domain + mailbox boundary.
   conditions.push(...tokenBoundaryConditions(auth));
   const rows = await db
@@ -608,6 +610,93 @@ const sendIntentSchema = z.object({
   idempotencyKey: z.string().min(8).max(100),
   basedOnContentRevision: z.number().int().nonnegative(),
   latestMessageId: z.string().optional().nullable(),
+});
+
+const composeSchema = z.object({
+  mailboxId: z.string().min(1).max(100),
+  to: z.email().max(320),
+  subject: z.string().trim().min(1).max(998),
+  body: z.string().trim().min(1).max(20_000),
+  idempotencyKey: z.uuid(),
+});
+
+/** Creates a provisional thread and sends its first human-approved message. */
+app.post("/api/compose", async (context) => {
+  const parsed = composeSchema.safeParse(await context.req.json().catch(() => null));
+  if (!parsed.success) return context.json({ error: "Invalid compose request" }, 400);
+  const auth = context.get("auth");
+  if (!grantHasScope(auth, "send:approve")) return context.json({ error: "Insufficient scope" }, 403);
+  if (!(await threadInBoundary(context.env, auth, { mailboxId: parsed.data.mailboxId }))) {
+    return context.json({ error: "Mailbox not found" }, 404);
+  }
+
+  const db = drizzle(context.env.DB);
+  const [mailbox] = await db
+    .select({ id: mailboxes.id })
+    .from(mailboxes)
+    .where(and(eq(mailboxes.id, parsed.data.mailboxId), eq(mailboxes.active, true)))
+    .limit(1);
+  if (!mailbox) return context.json({ error: "Mailbox not found" }, 404);
+
+  // A single random UUID is both the thread id and send idempotency key. A
+  // network retry therefore resolves to the same ThreadAgent and cannot create
+  // a second conversation.
+  const threadId = parsed.data.idempotencyKey;
+  const participantAddress = normalizeMailboxAddress(parsed.data.to);
+  const subject = normalizeSubject(parsed.data.subject);
+  const now = new Date();
+  await db.insert(threads).values({
+    id: threadId,
+    mailboxId: mailbox.id,
+    subject,
+    participantAddress,
+    preview: "",
+    unread: false,
+    messageCount: 0,
+    agentName: threadId,
+    updatedAt: now,
+    createdAt: now,
+  }).onConflictDoNothing();
+
+  const [thread] = await db.select({
+    mailboxId: threads.mailboxId,
+    subject: threads.subject,
+    participantAddress: threads.participantAddress,
+  }).from(threads).where(eq(threads.id, threadId)).limit(1);
+  if (
+    !thread ||
+    thread.mailboxId !== mailbox.id ||
+    thread.subject !== subject ||
+    thread.participantAddress !== participantAddress
+  ) {
+    return context.json({ error: "Compose request conflicts with an existing conversation" }, 409);
+  }
+
+  const agent = await getAgentByName<Env, ThreadAgent>(context.env.ThreadAgent, threadId);
+  try {
+    await agent.initializeProvisionalThread({ mailboxId: mailbox.id, subject, participantAddress });
+    const result = await agent.submitSendIntent({
+      body: parsed.data.body,
+      idempotencyKey: parsed.data.idempotencyKey,
+      basedOnContentRevision: 0,
+      latestMessageId: null,
+      actor: context.get("actor"),
+      initialMessage: true,
+    });
+    return context.json({ threadId, ...result } satisfies ComposeResult, 201);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Unable to send email";
+    if (message === SEND_ERROR_MESSAGES.disabled) return context.json({ error: message }, 403);
+    if (message === SEND_ERROR_MESSAGES.stale || message === SEND_ERROR_MESSAGES.concurrent) {
+      return context.json({ error: message }, 409);
+    }
+    if (message === "Thread identity conflict") {
+      return context.json({ error: "Compose request conflicts with an existing conversation" }, 409);
+    }
+    if (message === SEND_ERROR_MESSAGES.uncertain) return context.json({ error: message }, 503);
+    console.error("Compose send failed", { threadId, error });
+    return context.json({ error: "Unable to send email" }, 500);
+  }
 });
 
 /**

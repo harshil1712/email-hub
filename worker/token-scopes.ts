@@ -205,6 +205,7 @@ export const ROUTE_SCOPES: Record<string, ApiScope> = {
   "GET /api/product-domains": "threads:read",
   "GET /api/threads": "threads:read",
   "GET /api/search": "threads:read",
+  "POST /api/compose": "send:approve",
   "GET /api/threads/:threadId": "threads:read",
   "GET /api/threads/:threadId/attachments/:attachmentId": "threads:read",
   "GET /api/threads/:threadId/attachments/:attachmentId/preview": "threads:read",

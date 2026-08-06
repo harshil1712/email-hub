@@ -106,6 +106,36 @@ describe("EmailHubClient", () => {
     expect(JSON.parse(String(captured?.body))).toMatchObject({ idempotencyKey: "key-123" });
   });
 
+  it("composes a new thread through the approval-scoped endpoint", async () => {
+    let capturedUrl = "";
+    let captured: RequestInit | undefined;
+    const client = new EmailHubClient({
+      baseUrl: "https://hub.example.com",
+      fetch: mockFetch((url, init) => {
+        capturedUrl = url;
+        captured = init;
+        return jsonResponse(201, {
+          threadId: "91ec2306-0d6b-4d71-bfa4-95aeb856205a",
+          status: "accepted",
+          messageId: "m1",
+          providerMessageId: "p1",
+          contentRevision: 1,
+        });
+      }),
+    });
+    const result = await client.compose({
+      mailboxId: "support",
+      to: "casey@example.net",
+      subject: "Account question",
+      body: "Hello Casey",
+      idempotencyKey: "91ec2306-0d6b-4d71-bfa4-95aeb856205a",
+    });
+    expect(capturedUrl).toBe("https://hub.example.com/api/compose");
+    expect(captured?.method).toBe("POST");
+    expect(JSON.parse(String(captured?.body))).toMatchObject({ to: "casey@example.net" });
+    expect(result.threadId).toBe("91ec2306-0d6b-4d71-bfa4-95aeb856205a");
+  });
+
   it("throws EmailHubError on a network failure", async () => {
     const client = new EmailHubClient({
       baseUrl: "https://hub.example.com",

@@ -226,6 +226,7 @@ describe("routeScope", () => {
     expect(routeScope("POST", "/api/threads/:threadId/read")).toBe("threads:write");
     expect(routeScope("POST", "/api/threads/:threadId/draft")).toBe("draft:create");
     expect(routeScope("POST", "/api/threads/:threadId/send")).toBe("send:approve");
+    expect(routeScope("POST", "/api/compose")).toBe("send:approve");
     expect(routeScope("GET", "/api/threads/:threadId/send-intents")).toBe("send:approve");
     expect(routeScope("POST", "/api/threads/:threadId/send-intents/:intentId/resolve")).toBe("send:approve");
   });
@@ -253,6 +254,7 @@ describe("routeScope", () => {
       ["GET", "/api/product-domains"],
       ["GET", "/api/threads"],
       ["GET", "/api/search"],
+      ["POST", "/api/compose"],
       ["GET", "/api/threads/:threadId"],
       ["GET", "/api/threads/:threadId/attachments/:attachmentId"],
       ["GET", "/api/threads/:threadId/attachments/:attachmentId/preview"],

@@ -19,7 +19,7 @@ import {
 } from "@phosphor-icons/react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 
-import type { AttachmentView, DraftResponse, MessageView, ProductDomainSummary, ReplyInput, SearchResponse, SearchResult, SendIntentResult, ThreadDetail, ThreadSummary } from "../lib/api";
+import type { AttachmentView, ComposeInput, ComposeResult, DraftResponse, MailboxSummary, MessageView, ProductDomainSummary, ReplyInput, SearchResponse, SearchResult, SendIntentResult, ThreadDetail, ThreadSummary } from "../lib/api";
 
 interface InboxAppProps {
   selectedThreadId?: string;
@@ -86,6 +86,7 @@ function isImageType(mimeType: string): boolean {
 export function InboxApp({ selectedThreadId }: InboxAppProps) {
   const navigate = useNavigate();
   const [productDomains, setProductDomains] = useState<ProductDomainSummary[]>([]);
+  const [mailboxes, setMailboxes] = useState<MailboxSummary[]>([]);
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
   const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
   const [fullBodyAvailable, setFullBodyAvailable] = useState(true);
@@ -104,17 +105,28 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
   const [htmlBodies, setHtmlBodies] = useState<Record<string, string>>({});
   const [renderedHtml, setRenderedHtml] = useState<Record<string, boolean>>({});
   const [expandedMessages, setExpandedMessages] = useState<Record<string, boolean>>({});
+  const [composeOpen, setComposeOpen] = useState(false);
+  const [composeMailboxId, setComposeMailboxId] = useState("");
+  const [composeTo, setComposeTo] = useState("");
+  const [composeSubject, setComposeSubject] = useState("");
+  const [composeBody, setComposeBody] = useState("");
+  const [composeSending, setComposeSending] = useState(false);
+  const [composeNotice, setComposeNotice] = useState<string | null>(null);
+  const composeKey = useRef<string | null>(null);
 
   useEffect(() => {
     let active = true;
     Promise.all([
       api<ProductDomainSummary[]>("/api/product-domains"),
       api<ThreadSummary[]>(`/api/threads${productDomain === "all" ? "" : `?productDomain=${productDomain}`}`),
+      api<MailboxSummary[]>("/api/mailboxes"),
     ])
-      .then(([productRows, threadRows]) => {
+      .then(([productRows, threadRows, mailboxRows]) => {
         if (!active) return;
         setProductDomains(productRows);
         setThreads(threadRows);
+        setMailboxes(mailboxRows);
+        setComposeMailboxId((current) => mailboxRows.some((mailbox) => mailbox.id === current) ? current : mailboxRows[0]?.id || "");
         setLoading(false);
       })
       .catch((error: Error) => {
@@ -307,6 +319,53 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
     }
   }
 
+  function composeChanged(): void {
+    composeKey.current = null;
+    setComposeNotice(null);
+  }
+
+  function closeCompose(): void {
+    if (composeSending) return;
+    setComposeOpen(false);
+    setComposeNotice(null);
+  }
+
+  async function sendNewEmail(event: FormEvent): Promise<void> {
+    event.preventDefault();
+    if (!composeMailboxId || !composeTo.trim() || !composeSubject.trim() || !composeBody.trim()) return;
+    const idempotencyKey = composeKey.current ?? crypto.randomUUID();
+    composeKey.current = idempotencyKey;
+    setComposeSending(true);
+    setComposeNotice(null);
+    try {
+      const result = await api<ComposeResult>("/api/compose", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          mailboxId: composeMailboxId,
+          to: composeTo,
+          subject: composeSubject,
+          body: composeBody,
+          idempotencyKey,
+        } satisfies ComposeInput),
+      });
+      setComposeOpen(false);
+      setComposeTo("");
+      setComposeSubject("");
+      setComposeBody("");
+      composeKey.current = null;
+      const threadRows = await api<ThreadSummary[]>(
+        `/api/threads${productDomain === "all" ? "" : `?productDomain=${productDomain}`}`,
+      );
+      setThreads(threadRows);
+      await navigate({ to: "/thread/$threadId", params: { threadId: result.threadId } });
+    } catch (error) {
+      setComposeNotice(error instanceof Error ? error.message : "Unable to send email");
+    } finally {
+      setComposeSending(false);
+    }
+  }
+
   return (
     <main className={`app-shell ${detail ? "has-detail" : ""}`}>
       <aside className="product-rail">
@@ -346,7 +405,12 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
             <p className="eyebrow">Unified workspace</p>
             <h1>Inbox</h1>
           </div>
-          <Badge variant="secondary">{unreadTotal} unread</Badge>
+          <div className="inbox-header-actions">
+            <Badge variant="secondary">{unreadTotal} unread</Badge>
+            <Button size="sm" onClick={() => setComposeOpen(true)} disabled={mailboxes.length === 0}>
+              <PlusIcon size={14} weight="bold" /> Compose
+            </Button>
+          </div>
         </header>
 
         <div className="inbox-controls">
@@ -635,6 +699,70 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
           </>
         )}
       </section>
+
+      {composeOpen && (
+        <div className="compose-overlay" role="dialog" aria-modal="true" aria-labelledby="compose-title" onClick={closeCompose}>
+          <form className="compose-panel" onSubmit={(event) => void sendNewEmail(event)} onClick={(event) => event.stopPropagation()}>
+            <header className="compose-header">
+              <div>
+                <p className="eyebrow">New conversation</p>
+                <h2 id="compose-title">Compose email</h2>
+              </div>
+              <Button type="button" variant="ghost" shape="square" aria-label="Close composer" onClick={closeCompose}>
+                <XIcon size={18} />
+              </Button>
+            </header>
+            {composeNotice && <div className="notice compose-notice">{composeNotice}</div>}
+            <div className="compose-fields">
+              <label>
+                <span>From</span>
+                <select
+                  value={composeMailboxId}
+                  onChange={(event) => { setComposeMailboxId(event.target.value); composeChanged(); }}
+                  disabled={composeSending}
+                >
+                  {mailboxes.map((mailbox) => <option key={mailbox.id} value={mailbox.id}>{mailbox.name} — {mailbox.address}</option>)}
+                </select>
+              </label>
+              <label>
+                <span>To</span>
+                <Input
+                  type="email"
+                  aria-label="Recipient email"
+                  placeholder="name@example.com"
+                  value={composeTo}
+                  onValueChange={(value) => { setComposeTo(value); composeChanged(); }}
+                  disabled={composeSending}
+                />
+              </label>
+              <label>
+                <span>Subject</span>
+                <Input
+                  aria-label="Email subject"
+                  placeholder="What is this about?"
+                  value={composeSubject}
+                  onValueChange={(value) => { setComposeSubject(value); composeChanged(); }}
+                  disabled={composeSending}
+                />
+              </label>
+              <InputArea
+                aria-label="Email body"
+                placeholder="Write your message…"
+                value={composeBody}
+                onValueChange={(value) => { setComposeBody(value); composeChanged(); }}
+                rows={12}
+                disabled={composeSending}
+              />
+            </div>
+            <footer className="compose-actions">
+              <span><EnvelopeSimpleIcon size={14} /> A new thread appears after the provider accepts the message.</span>
+              <Button type="submit" disabled={composeSending || !composeMailboxId || !composeTo.trim() || !composeSubject.trim() || !composeBody.trim()}>
+                <PaperPlaneTiltIcon size={15} weight="fill" /> {composeSending ? "Sending" : "Send email"}
+              </Button>
+            </footer>
+          </form>
+        </div>
+      )}
     </main>
   );
 }
