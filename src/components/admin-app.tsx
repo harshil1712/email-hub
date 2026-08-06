@@ -16,6 +16,7 @@ import type {
   MailboxInput,
   ProductDomainInput,
 } from "../lib/api";
+import { ThemeSwitcher } from "./theme-switcher";
 
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, init);
@@ -285,6 +286,7 @@ export function AdminApp() {
             <p className="eyebrow">Unified workspace</p>
             <h1>Products &amp; mailboxes</h1>
           </div>
+          <ThemeSwitcher />
         </div>
       </header>
 

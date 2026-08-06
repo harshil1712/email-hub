@@ -20,6 +20,7 @@ import {
 import { useEffect, useRef, useState, type FormEvent } from "react";
 
 import type { AttachmentView, ComposeInput, ComposeResult, DraftResponse, MailboxSummary, MessageView, ProductDomainSummary, ReplyInput, SearchResponse, SearchResult, SendIntentResult, ThreadDetail, ThreadSummary } from "../lib/api";
+import { ThemeSwitcher } from "./theme-switcher";
 
 interface InboxAppProps {
   selectedThreadId?: string;
@@ -406,6 +407,7 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
             <h1>Inbox</h1>
           </div>
           <div className="inbox-header-actions">
+            <ThemeSwitcher />
             <Badge variant="secondary">{unreadTotal} unread</Badge>
             <Button size="sm" onClick={() => setComposeOpen(true)} disabled={mailboxes.length === 0}>
               <PlusIcon size={14} weight="bold" /> Compose

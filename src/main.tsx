@@ -6,6 +6,9 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 
 import { routeTree } from "./routeTree.gen";
+import { initializeTheme } from "./lib/theme";
+
+initializeTheme();
 
 const router = createRouter({ routeTree });
 
