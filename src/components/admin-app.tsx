@@ -1,4 +1,4 @@
-import { Badge, Button, Empty, Field, Input, InputArea, Switch } from "@cloudflare/kumo";
+import { Badge, Button, Empty, Input, InputArea, Switch } from "@cloudflare/kumo";
 import { useNavigate } from "@tanstack/react-router";
 import {
   ArrowLeftIcon,
@@ -43,10 +43,6 @@ const EMPTY_MAILBOX: MailboxInput = {
   color: "#2d6cdf",
   active: true,
 };
-
-function fieldError(message: string | null): string | undefined {
-  return message && message.length ? message : undefined;
-}
 
 export function AdminApp() {
   const navigate = useNavigate();
@@ -173,8 +169,11 @@ export function AdminApp() {
   }
 
   async function updateDomain(domainId: string, patch: Partial<Pick<ProductDomainInput, DomainToggleKey>>): Promise<void> {
+    if (busy) return;
     setBusy(true);
     setNotice(null);
+    setSelected((current) => current?.id === domainId ? { ...current, ...patch } : current);
+    setDomains((current) => current.map((domain) => domain.id === domainId ? { ...domain, ...patch } : domain));
     try {
       await api(`/api/admin/product-domains/${domainId}`, {
         method: "PUT",
@@ -184,6 +183,7 @@ export function AdminApp() {
       await Promise.all([loadDomains(), loadDetail(domainId)]);
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Unable to update product");
+      await Promise.all([loadDomains(), loadDetail(domainId)]);
     } finally {
       setBusy(false);
     }
@@ -192,18 +192,24 @@ export function AdminApp() {
   type DomainToggleKey =
   | "active"
   | "routingOnboarded"
-  | "sendingOnboarded"
-  | "spfVerified"
-  | "dkimVerified"
-  | "dmarcVerified";
+  | "sendingOnboarded";
 
-  const domainStatusToggles: Array<{ key: DomainToggleKey; label: string }> = [
-    { key: "active", label: "Active" },
-    { key: "routingOnboarded", label: "Routing onboarded" },
-    { key: "sendingOnboarded", label: "Sending onboarded" },
-    { key: "spfVerified", label: "SPF verified" },
-    { key: "dkimVerified", label: "DKIM verified" },
-    { key: "dmarcVerified", label: "DMARC verified" },
+  const domainAvailabilityToggles: Array<{ key: DomainToggleKey; label: string; description: string }> = [
+    {
+      key: "active",
+      label: "Product enabled",
+      description: "Make this product available to its configured mailboxes.",
+    },
+    {
+      key: "routingOnboarded",
+      label: "Receiving ready",
+      description: "Allow enabled mailboxes to receive email after routing is configured.",
+    },
+    {
+      key: "sendingOnboarded",
+      label: "Sending ready",
+      description: "Allow enabled mailboxes to send replies after Email Sending is configured.",
+    },
   ];
 
   async function saveMailbox(event: FormEvent): Promise<void> {
@@ -226,19 +232,24 @@ export function AdminApp() {
     }
   }
 
-  async function toggleMailbox(mailbox: AdminMailbox): Promise<void> {
-    if (!selectedProductDomainId) return;
+  async function setMailboxActive(mailbox: AdminMailbox, active: boolean): Promise<void> {
+    if (!selectedProductDomainId || busy) return;
     setBusy(true);
     setNotice(null);
+    setSelected((current) => current ? {
+      ...current,
+      mailboxes: current.mailboxes.map((item) => item.id === mailbox.id ? { ...item, active } : item),
+    } : current);
     try {
       await api(`/api/admin/mailboxes/${mailbox.id}`, {
         method: "PUT",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ active: !mailbox.active }),
+        body: JSON.stringify({ active }),
       });
       await loadDetail(selectedProductDomainId);
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Unable to update mailbox");
+      await loadDetail(selectedProductDomainId);
     } finally {
       setBusy(false);
     }
@@ -258,8 +269,6 @@ export function AdminApp() {
     }
   }
 
-  const onboardedCount = domains.filter((d) => d.active && d.routingOnboarded && d.sendingOnboarded).length;
-
   return (
     <main className="admin-shell">
       <header className="admin-header">
@@ -276,7 +285,6 @@ export function AdminApp() {
             <p className="eyebrow">Unified workspace</p>
             <h1>Products &amp; mailboxes</h1>
           </div>
-          <Badge variant="secondary">{onboardedCount}/{domains.length} online</Badge>
         </div>
       </header>
 
@@ -317,7 +325,7 @@ export function AdminApp() {
                     </span>
                     {!domain.active && <Badge variant="warning">Disabled</Badge>}
                     {domain.active && (!domain.routingOnboarded || !domain.sendingOnboarded) && (
-                      <Badge variant="secondary">Onboarding</Badge>
+                      <Badge variant="secondary">Setup needed</Badge>
                     )}
                   </button>
                 </li>
@@ -326,7 +334,7 @@ export function AdminApp() {
           )}
         </section>
 
-        <section className="admin-detail-pane">
+        <section className={`admin-detail-pane ${selected ? "" : "empty"}`}>
           {selected ? (
             <div className="admin-detail">
               <div className="admin-detail-head">
@@ -352,16 +360,24 @@ export function AdminApp() {
                 </div>
               </div>
 
-              <div className="admin-status-grid">
-                {domainStatusToggles.map(({ key, label }) => (
-                  <Switch
-                    key={key}
-                    label={label}
-                    checked={Boolean(selected[key])}
-                    onCheckedChange={(checked) => void updateDomain(selected.id, { [key]: checked })}
-                  />
-                ))}
-              </div>
+              <section className="admin-setup-panel" aria-labelledby="email-availability-heading">
+                <div className="admin-setup-head">
+                  <h3 id="email-availability-heading">Email availability</h3>
+                  <p>Turn these on only after the corresponding Cloudflare setup is complete.</p>
+                </div>
+                <div className="admin-status-grid">
+                  {domainAvailabilityToggles.map(({ key, label, description }) => (
+                    <div className="admin-status-control" key={key}>
+                      <Switch
+                        label={label}
+                        checked={Boolean(selected[key])}
+                        onCheckedChange={(checked) => void updateDomain(selected.id, { [key]: checked })}
+                      />
+                      <p>{description}</p>
+                    </div>
+                  ))}
+                </div>
+              </section>
 
               <h3 className="admin-subhead">Mailboxes</h3>
               {selected.mailboxes.length === 0 ? (
@@ -386,7 +402,7 @@ export function AdminApp() {
                       <Switch
                         aria-label={`Toggle ${mailbox.address}`}
                         checked={mailbox.active}
-                        onCheckedChange={() => void toggleMailbox(mailbox)}
+                        onCheckedChange={(checked) => void setMailboxActive(mailbox, checked)}
                       />
                       <Button
                         variant="ghost"
@@ -404,29 +420,23 @@ export function AdminApp() {
 
               <form className="admin-mailbox-form" onSubmit={(event) => void saveMailbox(event)}>
                 <h3 className="admin-subhead">Add mailbox</h3>
-                <Field label="Address">
-                  <Input
-                    aria-label="Mailbox address"
-                    placeholder="support@example.com"
-                    value={mailboxForm.address}
-                    onValueChange={(value) => setMailboxForm({ ...mailboxForm, address: value })}
-                  />
-                </Field>
-                <Field label="Display name">
-                  <Input
-                    aria-label="Display name"
-                    placeholder="Support"
-                    value={mailboxForm.name}
-                    onValueChange={(value) => setMailboxForm({ ...mailboxForm, name: value })}
-                  />
-                </Field>
-                <Field label="Color">
-                  <Input
-                    aria-label="Color"
-                    value={mailboxForm.color}
-                    onValueChange={(value) => setMailboxForm({ ...mailboxForm, color: value })}
-                  />
-                </Field>
+                <Input
+                  label="Address"
+                  placeholder="support@example.com"
+                  value={mailboxForm.address}
+                  onValueChange={(value) => setMailboxForm({ ...mailboxForm, address: value })}
+                />
+                <Input
+                  label="Display name"
+                  placeholder="Support"
+                  value={mailboxForm.name}
+                  onValueChange={(value) => setMailboxForm({ ...mailboxForm, name: value })}
+                />
+                <Input
+                  label="Color"
+                  value={mailboxForm.color}
+                  onValueChange={(value) => setMailboxForm({ ...mailboxForm, color: value })}
+                />
                 <Switch
                   label="Active"
                   checked={mailboxForm.active ?? true}
@@ -453,48 +463,38 @@ export function AdminApp() {
       {(showCreateForm || editingId !== null) && (
         <form className="admin-edit-form" onSubmit={(event) => void saveProduct(event)}>
           <h3>{editingId ? "Edit Product/Domain" : "New Product/Domain"}</h3>
-          <Field label="Name">
-            <Input
-              aria-label="Name"
-              value={product.name}
-              onValueChange={(value) => setProduct({ ...product, name: value })}
-              error={fieldError(product.name.trim() ? null : "Name is required")}
-            />
-          </Field>
-          <Field label="Color">
-            <Input
-              aria-label="Color"
-              value={product.color}
-              onValueChange={(value) => setProduct({ ...product, color: value })}
-            />
-          </Field>
-          <Field label="AI instructions">
-            <InputArea
-              aria-label="AI instructions"
-              rows={3}
-              value={product.aiInstructions}
-              onValueChange={(value) => setProduct({ ...product, aiInstructions: value })}
-            />
-          </Field>
-          <Field label="AI tone">
-            <Input
-              aria-label="AI tone"
-              value={product.aiTone}
-              onValueChange={(value) => setProduct({ ...product, aiTone: value })}
-            />
-          </Field>
-          <Field label="Docs search scope">
-            <Input
-              aria-label="Docs search scope"
-              value={product.docsSearchScope ?? ""}
-              onValueChange={(value) => setProduct({ ...product, docsSearchScope: value })}
-            />
-          </Field>
-          <div className="admin-edit-toggles">
-            <Switch label="Active" checked={product.active ?? true} onCheckedChange={(checked) => setProduct({ ...product, active: checked })} />
-            <Switch label="Routing onboarded" checked={product.routingOnboarded ?? false} onCheckedChange={(checked) => setProduct({ ...product, routingOnboarded: checked })} />
-            <Switch label="Sending onboarded" checked={product.sendingOnboarded ?? false} onCheckedChange={(checked) => setProduct({ ...product, sendingOnboarded: checked })} />
-          </div>
+          <p className="admin-edit-intro">
+            {editingId
+              ? "Update the product identity and AI guidance here. Email availability is managed from its setup panel."
+              : "Start with the product identity. You can add mailboxes and complete email setup next."}
+          </p>
+          <Input
+            label="Name"
+            value={product.name}
+            onValueChange={(value) => setProduct({ ...product, name: value })}
+            error={product.name.trim() ? undefined : "Name is required"}
+          />
+          <Input
+            label="Color"
+            value={product.color}
+            onValueChange={(value) => setProduct({ ...product, color: value })}
+          />
+          <InputArea
+            label="AI instructions"
+            rows={3}
+            value={product.aiInstructions}
+            onValueChange={(value) => setProduct({ ...product, aiInstructions: value })}
+          />
+          <Input
+            label="AI tone"
+            value={product.aiTone}
+            onValueChange={(value) => setProduct({ ...product, aiTone: value })}
+          />
+          <Input
+            label="Docs search scope"
+            value={product.docsSearchScope ?? ""}
+            onValueChange={(value) => setProduct({ ...product, docsSearchScope: value })}
+          />
           <div className="admin-edit-actions">
             <Button type="submit" disabled={busy || !product.name.trim()}>
               {editingId ? "Save changes" : "Create product"}

@@ -176,6 +176,32 @@ async function get(path: string) {
     expect(JSON.parse(audit?.metadata ?? "{}")?.productDomainId).toBe("pd-b");
   });
 
+  it("preserves omitted readiness and DNS flags during partial updates", async () => {
+    expect((await put("/admin/product-domains/pd-b", { sendingOnboarded: true })).status).toBe(200);
+    expect((await put("/admin/product-domains/pd-b", { routingOnboarded: true })).status).toBe(200);
+    expect((await put("/admin/product-domains/pd-b", { spfVerified: true })).status).toBe(200);
+    expect((await put("/admin/product-domains/pd-b", { dkimVerified: true })).status).toBe(200);
+
+    const [row] = await db
+      .select({
+        routingOnboarded: productDomains.routingOnboarded,
+        sendingOnboarded: productDomains.sendingOnboarded,
+        spfVerified: productDomains.spfVerified,
+        dkimVerified: productDomains.dkimVerified,
+        dmarcVerified: productDomains.dmarcVerified,
+      })
+      .from(productDomains)
+      .where(eq(productDomains.id, "pd-b"));
+
+    expect(row).toEqual({
+      routingOnboarded: true,
+      sendingOnboarded: true,
+      spfVerified: true,
+      dkimVerified: true,
+      dmarcVerified: false,
+    });
+  });
+
   it("rejects deleting a Product/Domain that still has child mailboxes", async () => {
     const res = await del("/admin/product-domains/pd-a");
     expect(res.status).toBe(409);
@@ -231,8 +257,12 @@ async function get(path: string) {
   it("disables a mailbox and audits the action", async () => {
     const res = await put("/admin/mailboxes/mb-1", { active: false });
     expect(res.status).toBe(200);
-    const [row] = await db.select({ active: mailboxes.active }).from(mailboxes).where(eq(mailboxes.id, "mb-1"));
-    expect(row?.active).toBe(false);
+    expect((await put("/admin/mailboxes/mb-1", { name: "Renamed support" })).status).toBe(200);
+    const [row] = await db
+      .select({ active: mailboxes.active, name: mailboxes.name })
+      .from(mailboxes)
+      .where(eq(mailboxes.id, "mb-1"));
+    expect(row).toEqual({ active: false, name: "Renamed support" });
     const [audit] = await db
       .select()
       .from(auditEvents)

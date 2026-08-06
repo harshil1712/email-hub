@@ -52,7 +52,22 @@ export const productDomainCreateSchema = z.object({
   active: z.boolean().optional().default(true),
 });
 
-export const productDomainUpdateSchema = productDomainCreateSchema.partial();
+// Keep update fields free of defaults. Applying `.partial()` to the create
+// schema preserves Zod's inner defaults, which would reset omitted readiness
+// flags during an otherwise single-field update.
+export const productDomainUpdateSchema = z.object({
+  name: z.string().trim().min(1).max(NAME_MAX).optional(),
+  color: z.string().regex(COLOR_RE, "Color must be a #RRGGBB hex value").optional(),
+  aiInstructions: z.string().trim().max(INSTRUCTIONS_MAX).optional(),
+  aiTone: z.string().trim().max(TONE_MAX).optional(),
+  docsSearchScope: z.string().trim().max(SCOPE_MAX).nullish(),
+  routingOnboarded: z.boolean().optional(),
+  sendingOnboarded: z.boolean().optional(),
+  spfVerified: z.boolean().optional(),
+  dkimVerified: z.boolean().optional(),
+  dmarcVerified: z.boolean().optional(),
+  active: z.boolean().optional(),
+});
 
 export const mailboxCreateSchema = z.object({
   address: z.string().trim().toLowerCase().regex(EMAIL_RE, "Address must be a valid email"),
@@ -62,7 +77,13 @@ export const mailboxCreateSchema = z.object({
   active: z.boolean().optional().default(true),
 });
 
-export const mailboxUpdateSchema = mailboxCreateSchema.partial();
+export const mailboxUpdateSchema = z.object({
+  address: z.string().trim().toLowerCase().regex(EMAIL_RE, "Address must be a valid email").optional(),
+  name: z.string().trim().min(1).max(NAME_MAX).optional(),
+  color: z.string().regex(COLOR_RE, "Color must be a #RRGGBB hex value").optional(),
+  productDomainId: z.string().min(1).optional(),
+  active: z.boolean().optional(),
+});
 
 /**
  * Normalizes a color by uppercasing hex digits for canonical comparison and

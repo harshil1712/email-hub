@@ -225,7 +225,6 @@ button { color: inherit; }
 }
 .admin-title h1 { margin: 0; font-size: 26px; letter-spacing: -.04em; }
 .admin-title p { margin-bottom: 4px; }
-.admin-header-row > :last-child { margin-left: auto; }
 .admin-notice { max-width: none; margin: 12px 28px 0; }
 .admin-layout {
   display: grid;
@@ -249,7 +248,7 @@ button { color: inherit; }
 .admin-domain-list { margin: 0; padding: 0 10px 16px; list-style: none; }
 .admin-domain-row {
   display: grid;
-  grid-template-columns: 26px minmax(0, 1fr) auto;
+  grid-template-columns: 20px minmax(0, 1fr) auto;
   align-items: center;
   gap: 11px;
   width: 100%;
@@ -261,13 +260,15 @@ button { color: inherit; }
   transition: background 130ms ease, border-color 130ms ease;
 }
 .admin-domain-row:hover { background: #f0eee7; }
-.admin-domain-row.selected { background: #e9e6dc; border-color: #d9d6cd; box-shadow: inset 3px 0 var(--accent); }
+.admin-domain-row.selected { background: #e9e6dc; border-color: #d9d6cd; }
 .admin-swatch { width: 20px; height: 20px; border-radius: 6px; box-shadow: inset 0 0 0 1px rgb(0 0 0 / 12%); }
 .admin-domain-copy { display: flex; min-width: 0; flex-direction: column; gap: 2px; }
 .admin-domain-copy strong { overflow: hidden; font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
 .admin-meta { color: #818179; font: 400 10px "DM Mono", monospace; }
-.admin-domain-row .kumo-badge, .admin-domain-row > span { justify-self: end; }
+.admin-domain-row .kumo-badge { justify-self: end; }
 .admin-detail-pane { min-width: 0; overflow-y: auto; background: #eeece5; padding: 26px clamp(20px, 3vw, 40px); }
+.admin-detail-pane.empty { display: grid; place-items: center; }
+.admin-detail-pane.empty .conversation-empty { width: 100%; height: auto; }
 .admin-detail { max-width: 760px; margin: 0 auto; }
 .admin-detail-head {
   display: flex;
@@ -279,16 +280,33 @@ button { color: inherit; }
 .admin-detail-head > div:first-child { display: flex; align-items: center; gap: 12px; }
 .admin-detail-head h2 { margin: 0; font-size: 22px; letter-spacing: -.03em; }
 .admin-detail-actions { display: flex; gap: 8px; }
-.admin-status-grid {
-  display: grid;
-  gap: 10px;
+.admin-setup-panel {
   margin-bottom: 24px;
   padding: 16px;
   border: 1px solid var(--line);
   border-radius: 11px;
   background: #faf9f5;
+}
+.admin-setup-head { margin-bottom: 14px; }
+.admin-setup-head h3 { margin: 0 0 4px; font-size: 13px; letter-spacing: -.02em; }
+.admin-setup-head p, .admin-status-control p, .admin-edit-intro {
+  margin: 0;
+  color: #74746d;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.admin-status-grid {
+  display: grid;
+  gap: 10px;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
 }
+.admin-status-control {
+  padding: 12px;
+  border: 1px solid #dfdcd3;
+  border-radius: 8px;
+  background: var(--paper);
+}
+.admin-status-control p { margin-top: 7px; }
 .admin-subhead { margin: 0 0 12px; }
 .admin-mailbox-list { margin: 0 0 24px; padding: 0; list-style: none; }
 .admin-mailbox-row {
@@ -324,16 +342,19 @@ button { color: inherit; }
   align-content: center;
   justify-items: stretch;
   gap: 14px;
+  box-sizing: border-box;
   max-width: 560px;
+  max-height: calc(100vh - 32px);
   margin: auto;
   padding: 30px;
   border: 1px solid var(--line);
   border-radius: 14px;
   background: var(--paper);
   box-shadow: 0 24px 60px rgb(23 24 22 / 28%);
+  overflow-y: auto;
 }
 .admin-edit-form h3 { margin: 0 0 6px; font-size: 20px; }
-.admin-edit-toggles { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 4px; }
+.admin-edit-intro { margin: -6px 0 2px; }
 .admin-edit-actions { display: flex; gap: 10px; justify-content: flex-end; margin-top: 6px; }
 
 @media (max-width: 900px) {
@@ -348,5 +369,5 @@ button { color: inherit; }
   .admin-detail-pane { padding: 20px 14px; }
   .admin-header-row { min-height: 84px; padding-inline: 14px; }
   .admin-notice { margin-inline: 14px; }
-  .admin-edit-form { max-width: none; height: 100vh; border-radius: 0; }
+  .admin-edit-form { max-width: none; height: 100vh; max-height: 100vh; border-radius: 0; }
 }
