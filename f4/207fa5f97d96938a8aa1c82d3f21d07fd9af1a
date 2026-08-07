@@ -1,0 +1,23 @@
+.gitignore
+  s_ddf26834adbf33::t_5aaa187752ae9b 9
+LICENSE
+  s_ddf26834adbf33::t_0fd2bafbef198b 1-21
+README.md
+  s_ddf26834adbf33::t_c9c076f068389e 339-353
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.10",
+  "base_commit_sha": "f4207fa5f97d96938a8aa1c82d3f21d07fd9af1a",
+  "prompts": {},
+  "sessions": {
+    "s_ddf26834adbf33": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_023295861ffe6bIqwMGJ5ScU37",
+        "model": "@cf/deepseek-ai/deepseek-v4-flash-0731"
+      },
+      "human_author": "Harshil Agrawal <harshil@cloudflare.com>"
+    }
+  }
+}
