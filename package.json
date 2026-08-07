@@ -1,8 +1,12 @@
 {
   "name": "email-hub",
   "private": true,
+  "license": "MIT",
   "version": "0.1.0",
   "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "dev": "vite",
     "build": "tsr generate && tsc --noEmit && vite build",
@@ -34,7 +38,7 @@
   },
   "devDependencies": {
     "@babel/plugin-proposal-decorators": "^8.0.2",
-    "@cloudflare/vite-plugin": "^1.50.0",
+    "@cloudflare/vite-plugin": "^1.51.1",
     "@tanstack/router-cli": "^1.167.22",
     "@tanstack/router-plugin": "^1.168.24",
     "@types/node": "^26.1.2",
@@ -45,6 +49,6 @@
     "typescript": "^7.0.2",
     "vite": "^8.1.5",
     "vitest": "^4.1.5",
-    "wrangler": "^4.118.0"
+    "wrangler": "^4.120.0"
   }
 }

@@ -336,6 +336,21 @@ npm run build
 npm run deploy
 ```
 
+## Contributing
+
+See [CONTRIBUTING.md](./CONTRIBUTING.md). Before opening a pull request,
+ensure `npm test`, `npm run typecheck`, and `npm run build` all pass.
+
+## Security
+
+To report a security vulnerability, use GitHub Private Vulnerability Reporting
+via the repository's **Security** tab. Do not disclose vulnerabilities in
+public issues. See [SECURITY.md](./SECURITY.md).
+
+## License
+
+Released under the [MIT License](./LICENSE).
+
 ## Current scope
 
 This is an MVP. Mailbox configuration now works through the `/admin` Product/Domain

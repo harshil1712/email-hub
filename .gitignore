@@ -6,5 +6,6 @@ dist/
 !.env.example
 worker-configuration.d.ts
 src/routeTree.gen.ts
+.tanstack/
 *.log
 .DS_Store
