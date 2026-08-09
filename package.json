@@ -10,14 +10,24 @@
   "scripts": {
     "dev": "vite",
     "build": "tsr generate && tsc --noEmit && vite build",
-    "deploy": "npm run build && wrangler deploy",
+    "deploy": "npm run build && npm run db:migrate:remote && wrangler deploy",
     "typecheck": "tsr generate && tsc --noEmit && tsc -p cli/tsconfig.json --noEmit",
     "test": "vitest run --config vitest.config.ts",
     "cf-typegen": "wrangler types",
     "cli": "tsx cli/index.ts",
     "cli:help": "tsx cli/index.ts --help",
-    "db:migrate:local": "wrangler d1 migrations apply email-hub-db --local",
-    "db:migrate:remote": "wrangler d1 migrations apply email-hub-db --remote"
+    "db:migrate:local": "wrangler d1 migrations apply DB --local",
+    "db:migrate:remote": "wrangler d1 migrations apply DB --remote"
+  },
+  "cloudflare": {
+    "bindings": {
+      "EMAIL_SECRET": {
+        "description": "Generate a long random value for signing Agent reply-routing metadata."
+      },
+      "AUTH_MODE": {
+        "description": "Use `access` in production after configuring Cloudflare Access. The `local` mode only works on loopback hosts."
+      }
+    }
   },
   "dependencies": {
     "@cloudflare/kumo": "^2.9.1",

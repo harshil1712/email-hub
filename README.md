@@ -2,10 +2,14 @@
 
 A unified inbox for product email addresses, built with React, TanStack Router, Kumo, Hono, Cloudflare Agents, D1, R2, Workers AI, and Email Service.
 
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/harshil1712/email-hub)
+
 Email Hub provides one shared workspace where authorized users manage email
 across multiple Product/Domain groups and mailbox addresses. Product/Domain is
 one organizational level, not separate Product and Domain hierarchies. It does
 not create a separate tenant or inbox for each user.
+
+![Relay Email Hub showing a unified inbox and email thread](./docs/screenshots/inbox.png)
 
 ## What works
 
@@ -26,6 +30,16 @@ not create a separate tenant or inbox for each user.
 - Deterministic React Email outbound HTML, rendered from the immutable approved payload and stored on the canonical message only after Email Service accepts the send
 
 Email sending is disabled by default.
+
+## Deploy to Cloudflare
+
+Use the button above to clone the project into your GitHub or GitLab account,
+provision its supported Cloudflare resources, and deploy it with Workers Builds.
+
+The initial deployment keeps email sending disabled and is not production-ready
+on its own. Complete the [Cloudflare setup](#cloudflare-setup) to configure
+Email Routing, Email Sending, AI Search, secrets, migrations, Cloudflare Access,
+and a protected custom domain.
 
 ## Local development
 
