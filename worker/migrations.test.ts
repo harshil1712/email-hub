@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join, dirname } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 
 const migrationsDir = join(dirname(fileURLToPath(import.meta.url)), "..", "migrations");
@@ -82,5 +83,47 @@ describe("D1 migration 0005 (Product/Domain + mailbox admin)", () => {
     // No applied column may be dropped or renamed.
     expect(s).not.toMatch(/DROP COLUMN/);
     expect(s).not.toMatch(/ALTER TABLE mailboxes DROP/);
+  });
+});
+
+describe("D1 migration 0007 (remove template seed)", () => {
+  const migrationNames = [
+    "0001_initial.sql",
+    "0002_audit_events.sql",
+    "0003_product_domains_routing.sql",
+    "0004_send_intent_recovery.sql",
+    "0005_product_domain_admin.sql",
+    "0006_api_tokens.sql",
+  ];
+
+  function databaseBeforeCleanup(): DatabaseSync {
+    const db = new DatabaseSync(":memory:");
+    for (const name of migrationNames) {
+      db.exec(readFileSync(join(migrationsDir, name), "utf8"));
+    }
+    return db;
+  }
+
+  it("leaves a newly migrated workspace empty", () => {
+    const db = databaseBeforeCleanup();
+    db.exec(readFileSync(join(migrationsDir, "0007_remove_template_seed.sql"), "utf8"));
+
+    expect(db.prepare("SELECT COUNT(*) AS count FROM product_domains").get()).toEqual({ count: 0 });
+    expect(db.prepare("SELECT COUNT(*) AS count FROM mailboxes").get()).toEqual({ count: 0 });
+    expect(db.prepare("SELECT COUNT(*) AS count FROM threads").get()).toEqual({ count: 0 });
+    expect(db.prepare("SELECT COUNT(*) AS count FROM messages").get()).toEqual({ count: 0 });
+    db.close();
+  });
+
+  it("preserves a template mailbox that an installation has modified", () => {
+    const db = databaseBeforeCleanup();
+    db.exec("UPDATE mailboxes SET address = 'support@real.example' WHERE id = 'support'");
+    db.exec(readFileSync(join(migrationsDir, "0007_remove_template_seed.sql"), "utf8"));
+
+    expect(db.prepare("SELECT address FROM mailboxes WHERE id = 'support'").get()).toEqual({
+      address: "support@real.example",
+    });
+    expect(db.prepare("SELECT id FROM mailboxes WHERE id = 'hello'").get()).toBeUndefined();
+    db.close();
   });
 });

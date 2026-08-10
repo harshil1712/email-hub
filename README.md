@@ -37,6 +37,8 @@ Use the button above to clone the project into your GitHub or GitLab account,
 provision its supported Cloudflare resources, and deploy it with Workers Builds.
 The D1 database, R2 bucket, delivery-event queue, and Durable Object namespaces
 are provisioned automatically, and the deploy command applies the D1 migrations.
+The deployed workspace starts empty; create your own Product/Domain groups and
+mailboxes from `/admin`.
 
 If you connect the repository manually instead of using the button, configure
 Workers Builds with these commands so provisioning and migrations both run:
@@ -305,9 +307,9 @@ never persisted; there is no autonomous sending.
    provisions D1, R2, Queues, and Durable Objects and then applies the D1
    migrations automatically. Workers Builds runs these as separate commands.
 2. Create the `email-hub-messages` AI Search instance (see below).
-3. Replace the example mailbox addresses in the migration and `send_email` binding. New
-   mailboxes are added at `/admin`; each address must also be listed in the `send_email`
-   `allowed_sender_addresses` binding before Email Service will send from it.
+3. Create Product/Domain groups and mailboxes at `/admin`. Replace the example
+   addresses in the `send_email` binding with those mailbox addresses before
+   enabling outbound email; each sender must be present in the binding allow-list.
 4. Onboard each domain in Cloudflare Email Sending and Email Routing.
 5. Route each mailbox address to this Worker.
 6. Subscribe the Email Sending lifecycle queue (`email-hub-email-events`) to each
