@@ -9,9 +9,9 @@
   },
   "scripts": {
     "dev": "vite",
-    "build": "tsr generate && tsc --noEmit && vite build",
+    "build": "npm run cf-typegen && tsr generate && tsc --noEmit && vite build",
     "deploy": "npm run build && npm run db:migrate:remote && wrangler deploy",
-    "typecheck": "tsr generate && tsc --noEmit && tsc -p cli/tsconfig.json --noEmit",
+    "typecheck": "npm run cf-typegen && tsr generate && tsc --noEmit && tsc -p cli/tsconfig.json --noEmit",
     "test": "vitest run --config vitest.config.ts",
     "cf-typegen": "wrangler types",
     "cli": "tsx cli/index.ts",
