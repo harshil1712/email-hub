@@ -117,12 +117,13 @@ npx wrangler secret put AUTH_MODE
 
 ### Access configuration
 
-The Access team domain and application AUD tag are non-secret Wrangler vars
-configured in `wrangler.jsonc` for deployment:
+The Access team domain and application AUD tag are required Worker secrets so
+deployment-specific values are not committed to the repository. Configure them
+interactively with `wrangler secret put`:
 
-```dotenv
-ACCESS_TEAM_DOMAIN=https://your-team.cloudflareaccess.com
-ACCESS_AUD=your-access-application-aud-tag
+```bash
+npx wrangler secret put ACCESS_TEAM_DOMAIN
+npx wrangler secret put ACCESS_AUD
 ```
 
 Successful outbound reply actions are recorded in the `audit_events` D1 table,
@@ -317,7 +318,7 @@ never persisted; there is no autonomous sending.
 7. Set `EMAIL_SECRET` with `npx wrangler secret put EMAIL_SECRET`.
 8. Set the `AUTH_MODE` secret to `access` with `npx wrangler secret put AUTH_MODE`.
 9. Add a custom domain, protect it with Cloudflare Access, and keep `workers_dev` and preview URLs disabled.
-10. Configure `ACCESS_TEAM_DOMAIN` and `ACCESS_AUD` for the Cloudflare Access application.
+10. Set the `ACCESS_TEAM_DOMAIN` and `ACCESS_AUD` secrets for the Cloudflare Access application.
 11. Set `SEND_ENABLED` to `true` only after authentication and routing are configured.
 
 ### AI Search provisioning

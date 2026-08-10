@@ -26,6 +26,12 @@
       },
       "AUTH_MODE": {
         "description": "Use `access` in production after configuring Cloudflare Access. The `local` mode only works on loopback hosts."
+      },
+      "ACCESS_TEAM_DOMAIN": {
+        "description": "The HTTPS URL of the Cloudflare Access team domain used as the JWT issuer."
+      },
+      "ACCESS_AUD": {
+        "description": "The AUD tag of the Cloudflare Access application protecting this Worker."
       }
     }
   },
