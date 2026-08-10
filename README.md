@@ -35,11 +35,21 @@ Email sending is disabled by default.
 
 Use the button above to clone the project into your GitHub or GitLab account,
 provision its supported Cloudflare resources, and deploy it with Workers Builds.
+The D1 database, R2 bucket, delivery-event queue, and Durable Object namespaces
+are provisioned automatically, and the deploy command applies the D1 migrations.
+
+If you connect the repository manually instead of using the button, configure
+Workers Builds with these commands so provisioning and migrations both run:
+
+```text
+Build command:  npm run build
+Deploy command: npm run deploy
+```
 
 The initial deployment keeps email sending disabled and is not production-ready
 on its own. Complete the [Cloudflare setup](#cloudflare-setup) to configure
-Email Routing, Email Sending, AI Search, secrets, migrations, Cloudflare Access,
-and a protected custom domain.
+Email Routing, Email Sending, AI Search, secrets, Cloudflare Access, and a
+protected custom domain.
 
 ## Local development
 
@@ -291,22 +301,22 @@ never persisted; there is no autonomous sending.
 
 ## Cloudflare setup
 
-1. Create a D1 database and replace the placeholder `database_id` in `wrangler.jsonc`.
-2. Create the `email-hub-objects` R2 bucket.
-3. Create the `email-hub-messages` AI Search instance (see below).
-4. Replace the example mailbox addresses in the migration and `send_email` binding. New
+1. Build with `npm run build`, then deploy with `npm run deploy`; Wrangler
+   provisions D1, R2, Queues, and Durable Objects and then applies the D1
+   migrations automatically. Workers Builds runs these as separate commands.
+2. Create the `email-hub-messages` AI Search instance (see below).
+3. Replace the example mailbox addresses in the migration and `send_email` binding. New
    mailboxes are added at `/admin`; each address must also be listed in the `send_email`
    `allowed_sender_addresses` binding before Email Service will send from it.
-5. Onboard each domain in Cloudflare Email Sending and Email Routing.
-6. Route each mailbox address to this Worker.
-7. Subscribe the Email Sending lifecycle queue (`email-hub-email-events`) to each
+4. Onboard each domain in Cloudflare Email Sending and Email Routing.
+5. Route each mailbox address to this Worker.
+6. Subscribe the Email Sending lifecycle queue (`email-hub-email-events`) to each
    sending domain so delivery events reach the Worker's `queue` handler.
-8. Set `EMAIL_SECRET` with `npx wrangler secret put EMAIL_SECRET`.
-9. Set the `AUTH_MODE` secret to `access` with `npx wrangler secret put AUTH_MODE`.
-10. Apply remote migrations with `npm run db:migrate:remote`.
-11. Add a custom domain, protect it with Cloudflare Access, and keep `workers_dev` and preview URLs disabled.
-12. Configure `ACCESS_TEAM_DOMAIN` and `ACCESS_AUD` for the Cloudflare Access application.
-13. Set `SEND_ENABLED` to `true` only after authentication and routing are configured.
+7. Set `EMAIL_SECRET` with `npx wrangler secret put EMAIL_SECRET`.
+8. Set the `AUTH_MODE` secret to `access` with `npx wrangler secret put AUTH_MODE`.
+9. Add a custom domain, protect it with Cloudflare Access, and keep `workers_dev` and preview URLs disabled.
+10. Configure `ACCESS_TEAM_DOMAIN` and `ACCESS_AUD` for the Cloudflare Access application.
+11. Set `SEND_ENABLED` to `true` only after authentication and routing are configured.
 
 ### AI Search provisioning
 

@@ -37,7 +37,6 @@
     {
       "binding": "DB",
       "database_name": "email-hub-db",
-      "database_id": "00000000-0000-0000-0000-000000000000",
       "migrations_dir": "./migrations"
     }
   ],
@@ -57,6 +56,12 @@
     }
   ],
   "queues": {
+    "producers": [
+      {
+        "binding": "EMAIL_EVENTS",
+        "queue": "email-hub-email-events"
+      }
+    ],
     "consumers": [
       {
         "queue": "email-hub-email-events",
