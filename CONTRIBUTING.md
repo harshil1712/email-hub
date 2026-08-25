@@ -66,13 +66,14 @@ curl -X POST \
 - D1 stores shared workspace, Product/Domain, and mailbox configuration, plus
   the thread directory, routing metadata, audit records, and bounded global
   projections; it is not the canonical message-body store.
-- R2 stores raw MIME and future attachment data. Attachment bytes live in R2,
-  never in ThreadAgent SQLite; downloads pass through authenticated,
-  thread-authorized endpoints.
+- R2 stores raw MIME, attachment bodies, and approved outbound payload
+  snapshots. Attachment bytes live in R2, never in ThreadAgent SQLite; downloads
+  pass through authenticated, thread-authorized endpoints.
 - AI drafts are ephemeral and human-approved. Do not add autonomous sending
   without an explicit requirement.
 - Treat sender addresses, subjects, bodies, HTML, headers, links, and
-  attachments as untrusted input. Received inbound HTML is never rendered.
+  attachments as untrusted input. Received inbound HTML is sanitized server-side
+  before rendering.
 - Sign Agent routing headers with `EMAIL_SECRET`; never trust unsigned Agent
   routing headers.
 - Preserve mailbox boundaries in every query.

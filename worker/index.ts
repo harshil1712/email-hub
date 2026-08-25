@@ -5,7 +5,7 @@ import { drizzle } from "drizzle-orm/d1";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 
-import type { ComposeResult, DraftResponse, MailboxSummary, ProductDomainSummary, SearchResponse, SearchResult, ThreadDetail, ThreadSummary } from "../src/lib/api";
+import type { ComposeResult, DeliveryStatusResponse, DraftResponse, MailboxSummary, ProductDomainSummary, SearchResponse, SearchResult, ThreadDetail, ThreadSummary } from "../src/lib/api";
 import { createAdminRouter } from "./admin";
 import { type AccessIdentity } from "./auth";
 import {
@@ -50,11 +50,16 @@ import {
   nextCursorForPage,
 } from "./reconciliation";
 import { SEND_ERROR_MESSAGES } from "./send-intent";
-import { ThreadAgent, type ThreadDetailResult } from "./thread-agent";
+import { ThreadAgent, type ThreadDetailResult, type ThreadDeliveriesResult } from "./thread-agent";
 import {
   buildAttachmentResponseHeaders,
   isInlinePreviewSafe,
 } from "./attachments";
+import {
+  checkUploadContentLength,
+  checkUploadFileSize,
+  writeOutboundAttachment,
+} from "./outbound-attachments";
 import {
   classifyObjectKey,
   PENDING_RECEIPT_STALE_SECONDS,
@@ -367,6 +372,76 @@ app.get("/api/threads/:threadId", async (context) => {
 });
 
 /**
+ * Per-recipient delivery status for a thread's outbound messages, served from
+ * the canonical ThreadAgent read path (never a lagging/leaking D1 projection).
+ * Requires `threads:read` and preserves the thread/mailbox boundary with the
+ * same lazy legacy-D1 backfill behavior as thread detail. The server decides
+ * `includeBcc`: Access users have it; API tokens need an explicit `bcc:read`
+ * scope. The client can never request BCC inclusion. ISO timestamps at the API
+ * boundary.
+ */
+app.get("/api/threads/:threadId/deliveries", async (context) => {
+  const db = drizzle(context.env.DB);
+  const auth = context.get("auth");
+  const threadId = context.req.param("threadId");
+  if (!grantHasScope(auth, "threads:read")) return context.json({ error: "Insufficient scope" }, 403);
+  const [thread] = await db
+    .select({ id: threads.id, mailboxId: threads.mailboxId })
+    .from(threads)
+    .where(and(eq(threads.id, threadId), ne(threads.status, "tombstoned")))
+    .limit(1);
+  if (!thread) return context.json({ error: "Thread not found" }, 404);
+  if (!(await threadInBoundary(context.env, auth, { mailboxId: thread.mailboxId }))) {
+    return context.json({ error: "Thread not found" }, 404);
+  }
+
+  // BCC is decided entirely server-side. Access identities hold every scope
+  // (grantHasScope returns true for them); tokens require the explicit scope.
+  const includeBcc = grantHasScope(auth, "bcc:read");
+  const agent = await getAgentByName<Env, ThreadAgent>(context.env.ThreadAgent, threadId);
+  let result: ThreadDeliveriesResult;
+  try {
+    // 200 matches the thread-detail page, so every rendered outbound message in
+    // a detail page has per-recipient delivery status.
+    result = await agent.getDeliveries({ limit: 200, includeBcc });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (message === "Thread not found") {
+      await agent.backfillThread({ mailboxId: thread.mailboxId });
+      result = await agent.getDeliveries({ limit: 200, includeBcc });
+    } else {
+      console.error("Thread deliveries Agent error", { threadId, error });
+      return context.json({ error: "Unable to load delivery status" }, 500);
+    }
+  }
+
+  const response: DeliveryStatusResponse = {
+    threadId: result.threadId,
+    mailboxId: result.mailboxId,
+    messages: result.messages.map((message) => ({
+      messageId: message.messageId,
+      threadSeq: message.threadSeq,
+      providerMessageId: message.providerMessageId,
+      occurredAt: new Date(message.occurredAt * 1000).toISOString(),
+      awaitingEvents: message.awaitingEvents,
+      recipients: message.recipients.map((recipient) => ({
+        recipientType: recipient.recipientType,
+        address: recipient.address,
+        displayName: recipient.displayName,
+        state: recipient.state,
+        terminal: recipient.terminal,
+        providerEventId: recipient.providerEventId,
+        eventTimestamp:
+          recipient.eventTimestamp === null
+            ? null
+            : new Date(recipient.eventTimestamp * 1000).toISOString(),
+      })),
+    })),
+  };
+  return context.json(response);
+});
+
+/**
  * Authorized download of an inbound attachment. Verifies the thread exists and
  * is owned by the mailbox, then asks the ThreadAgent to confirm the attachment
  * belongs to this thread before returning its R2 pointer. The raw R2 URL is
@@ -481,10 +556,133 @@ app.get("/api/threads/:threadId/attachments/:attachmentId/preview", async (conte
 });
 
 /**
- * Authorized access to a canonical message's renderable HTML. Only
- * `approved_outbound` HTML (the immutable payload derivation) is returned;
- * untrusted inbound HTML is never served this phase. Used by the client to
- * render outbound message bodies.
+ * Authorized upload of an outbound attachment for a reply thread. The bytes are
+ * stored in R2 under a deterministic mailbox-scoped key and a typed handle is
+ * returned. The client submits the handle with send/prepare requests.
+ */
+app.post("/api/threads/:threadId/attachments", async (context) => {
+  const db = drizzle(context.env.DB);
+  const auth = context.get("auth");
+  const threadId = context.req.param("threadId");
+  if (!grantHasScope(auth, "send:approve")) return context.json({ error: "Insufficient scope" }, 403);
+  const [thread] = await db
+    .select({ id: threads.id, mailboxId: threads.mailboxId })
+    .from(threads)
+    .where(and(eq(threads.id, threadId), ne(threads.status, "tombstoned")))
+    .limit(1);
+  if (!thread) return context.json({ error: "Thread not found" }, 404);
+  if (!(await threadInBoundary(context.env, auth, { mailboxId: thread.mailboxId }))) {
+    return context.json({ error: "Thread not found" }, 404);
+  }
+
+  const sizeGate = checkUploadContentLength(context.req.header("Content-Length"));
+  if (!sizeGate.ok) {
+    return context.json({ error: sizeGate.reason }, 413);
+  }
+
+  let file: File | null = null;
+  try {
+    const formData = await context.req.formData();
+    file = formData.get("file") as File | null;
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    console.error("Attachment upload parse failed", { threadId, reason });
+    return context.json({ error: "Invalid upload" }, 400);
+  }
+  if (!file || typeof file.name !== "string") {
+    return context.json({ error: "Missing file" }, 400);
+  }
+
+  const fileSizeGate = checkUploadFileSize(file.size);
+  if (!fileSizeGate.ok) {
+    return context.json({ error: fileSizeGate.reason }, 413);
+  }
+
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const agent = await getAgentByName<Env, ThreadAgent>(context.env.ThreadAgent, threadId);
+  try {
+    const handle = await agent.uploadAttachment({
+      bytes,
+      filename: file.name,
+      mimeType: file.type || "application/octet-stream",
+    });
+    return context.json(handle, 201);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    console.error("Attachment upload failed", { threadId, reason });
+    return context.json({ error: "Unable to upload attachment" }, 500);
+  }
+});
+
+/**
+ * Authorized upload of an outbound attachment for a new compose message. Stores
+ * bytes in a deterministic mailbox-scoped R2 key and returns a typed handle.
+ * The client submits handles with the compose request.
+ */
+app.post("/api/compose/:mailboxId/attachments", async (context) => {
+  const db = drizzle(context.env.DB);
+  const auth = context.get("auth");
+  const mailboxId = context.req.param("mailboxId");
+  if (!grantHasScope(auth, "send:approve")) return context.json({ error: "Insufficient scope" }, 403);
+  if (!(await threadInBoundary(context.env, auth, { mailboxId }))) {
+    return context.json({ error: "Mailbox not found" }, 404);
+  }
+  const [mailbox] = await db
+    .select({ id: mailboxes.id })
+    .from(mailboxes)
+    .where(and(eq(mailboxes.id, mailboxId), eq(mailboxes.active, true)))
+    .limit(1);
+  if (!mailbox) return context.json({ error: "Mailbox not found" }, 404);
+
+  const sizeGate = checkUploadContentLength(context.req.header("Content-Length"));
+  if (!sizeGate.ok) {
+    return context.json({ error: sizeGate.reason }, 413);
+  }
+
+  let file: File | null = null;
+  try {
+    const formData = await context.req.formData();
+    file = formData.get("file") as File | null;
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    console.error("Attachment upload parse failed", { mailboxId, reason });
+    return context.json({ error: "Invalid upload" }, 400);
+  }
+  if (!file || typeof file.name !== "string") {
+    return context.json({ error: "Missing file" }, 400);
+  }
+
+  const fileSizeGate = checkUploadFileSize(file.size);
+  if (!fileSizeGate.ok) {
+    return context.json({ error: fileSizeGate.reason }, 413);
+  }
+
+  try {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const handle = await writeOutboundAttachment(context.env.MAIL_OBJECTS, mailboxId, {
+      bytes,
+      filename: file.name,
+      mimeType: file.type || "application/octet-stream",
+    });
+    return context.json(handle, 201);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    console.error("Attachment upload failed", { mailboxId, reason });
+    return context.json({ error: "Unable to upload attachment" }, 500);
+  }
+});
+
+/**
+ * Authorized access to a canonical message's renderable HTML.
+ *
+ * - `approved_outbound`: the exact immutable React Email payload derivation;
+ *   returned for outbound messages.
+ * - `sanitized_inbound`: the server-sanitized version of untrusted inbound HTML;
+ *   raw inbound HTML is never served. Pre-v6 rows are lazily sanitized on first
+ *   read and cached.
+ *
+ * Responses carry nosniff/no-store and a restrictive CSP so the JSON payload
+ * cannot be misused as active content.
  */
 app.get("/api/threads/:threadId/messages/:messageId/html", async (context) => {
   const db = drizzle(context.env.DB);
@@ -506,9 +704,18 @@ app.get("/api/threads/:threadId/messages/:messageId/html", async (context) => {
     const agent = await getAgentByName<Env, ThreadAgent>(context.env.ThreadAgent, threadId);
     const result = await agent.getMessageHtml({ messageId });
     if (!result) return context.json({ error: "Message not found" }, 404);
-    return context.json(result);
+    return context.json(
+      result,
+      200,
+      {
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "no-store",
+        "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+      },
+    );
   } catch (error) {
-    console.error("Message HTML lookup failed", { threadId, messageId, error });
+    const errorCategory = error instanceof Error ? error.name : "unknown_error";
+    console.error("Message HTML lookup failed", { threadId, messageId, errorCategory });
     return context.json({ error: "Unable to load message" }, 500);
   }
 });
@@ -605,11 +812,21 @@ app.post("/api/threads/:threadId/draft", async (context) => {
   }
 });
 
+const attachmentHandleSchema = z.object({
+  objectKey: z.string().min(1).max(500),
+  filename: z.string().min(1).max(255),
+  mimeType: z.string().min(1).max(200),
+  size: z.number().int().nonnegative(),
+  checksum: z.string().length(64).regex(/^[a-f0-9]+$/),
+  disposition: z.enum(["attachment"]).default("attachment"),
+});
+
 const sendIntentSchema = z.object({
   body: z.string().trim().min(1).max(20_000),
   idempotencyKey: z.string().min(8).max(100),
   basedOnContentRevision: z.number().int().nonnegative(),
   latestMessageId: z.string().optional().nullable(),
+  attachments: z.array(attachmentHandleSchema).max(32).optional().default([]),
 });
 
 const composeSchema = z.object({
@@ -618,6 +835,7 @@ const composeSchema = z.object({
   subject: z.string().trim().min(1).max(998),
   body: z.string().trim().min(1).max(20_000),
   idempotencyKey: z.uuid(),
+  attachments: z.array(attachmentHandleSchema).max(32).optional().default([]),
 });
 
 /** Creates a provisional thread and sends its first human-approved message. */
@@ -680,6 +898,7 @@ app.post("/api/compose", async (context) => {
       idempotencyKey: parsed.data.idempotencyKey,
       basedOnContentRevision: 0,
       latestMessageId: null,
+      attachments: parsed.data.attachments,
       actor: context.get("actor"),
       initialMessage: true,
     });
@@ -724,13 +943,14 @@ app.post("/api/threads/:threadId/send", async (context) => {
 
    const agent = await getAgentByName<Env, ThreadAgent>(context.env.ThreadAgent, threadId);
    try {
-     const result = await agent.submitSendIntent({
-       body: parsed.data.body,
-       idempotencyKey: parsed.data.idempotencyKey,
-       basedOnContentRevision: parsed.data.basedOnContentRevision,
-       latestMessageId: parsed.data.latestMessageId ?? null,
-       actor: context.get("actor"),
-     });
+      const result = await agent.submitSendIntent({
+        body: parsed.data.body,
+        idempotencyKey: parsed.data.idempotencyKey,
+        basedOnContentRevision: parsed.data.basedOnContentRevision,
+        latestMessageId: parsed.data.latestMessageId ?? null,
+        attachments: parsed.data.attachments,
+        actor: context.get("actor"),
+      });
      return context.json(result);
    } catch (error) {
      const message = error instanceof Error ? error.message : "Unable to send reply";
@@ -747,6 +967,7 @@ const prepareReplySchema = z.object({
   body: z.string().trim().min(1).max(20_000),
   basedOnContentRevision: z.number().int().nonnegative(),
   latestMessageId: z.string().optional().nullable(),
+  attachments: z.array(attachmentHandleSchema).max(32).optional().default([]),
 });
 
 /**
@@ -776,6 +997,7 @@ app.post("/api/threads/:threadId/prepare", async (context) => {
         body: parsed.data.body,
         basedOnContentRevision: parsed.data.basedOnContentRevision,
         latestMessageId: parsed.data.latestMessageId ?? null,
+        attachments: parsed.data.attachments,
         actor: context.get("actor"),
       }),
       201,

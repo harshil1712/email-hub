@@ -10,12 +10,14 @@ import {
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 
 import type {
+  AdminDeliveryReadinessResponse,
   AdminMailbox,
   AdminProductDomain,
   AdminProductDomainDetail,
   MailboxInput,
   ProductDomainInput,
 } from "../lib/api";
+import { domainReadinessStatusLabel, mailboxDomain, type DomainReadinessStatus } from "./delivery-status";
 import { ThemeSwitcher } from "./theme-switcher";
 
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
@@ -45,6 +47,17 @@ const EMPTY_MAILBOX: MailboxInput = {
   active: true,
 };
 
+function readinessBadgeVariant(status: DomainReadinessStatus): "success" | "warning" | "secondary" {
+  switch (status) {
+    case "events_received":
+      return "success";
+    case "awaiting_events":
+      return "warning";
+    default:
+      return "secondary";
+  }
+}
+
 export function AdminApp() {
   const navigate = useNavigate();
   const [domains, setDomains] = useState<AdminProductDomain[]>([]);
@@ -52,6 +65,9 @@ export function AdminApp() {
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [readiness, setReadiness] = useState<AdminDeliveryReadinessResponse | null>(null);
+  const [readinessLoading, setReadinessLoading] = useState(false);
+  const [readinessError, setReadinessError] = useState<string | null>(null);
 
   // Create/edit form state
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -62,6 +78,11 @@ export function AdminApp() {
   const [mailboxForm, setMailboxForm] = useState<MailboxInput>(EMPTY_MAILBOX);
 
   const selectedProductDomainId = selected?.id ?? null;
+  const selectedReadinessKey = selected
+    ? `${selected.active}:${selected.sendingOnboarded}:${selected.mailboxes
+        .map((mailbox) => `${mailbox.id}:${mailbox.address}:${mailbox.active}`)
+        .join("|")}`
+    : "";
 
   const loadDomains = useMemo(
     () => async () => {
@@ -93,6 +114,55 @@ export function AdminApp() {
     },
     [],
   );
+
+  useEffect(() => {
+    if (!selectedProductDomainId) {
+      setReadiness(null);
+      setReadinessError(null);
+      setReadinessLoading(false);
+      return;
+    }
+    let active = true;
+    setReadinessLoading(true);
+    setReadinessError(null);
+    const readinessUrl = `/api/admin/delivery-readiness?productDomainId=${encodeURIComponent(selectedProductDomainId)}`;
+    api<AdminDeliveryReadinessResponse>(readinessUrl)
+      .then((response) => {
+        if (!active) return;
+        setReadiness(response);
+      })
+      .catch((error: Error) => {
+        if (!active) return;
+        setReadiness(null);
+        setReadinessError(error.message);
+      })
+      .finally(() => {
+        if (active) setReadinessLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [selectedProductDomainId, selectedReadinessKey]);
+
+  const relevantReadiness = useMemo(() => {
+    if (!readiness || !selected || selected.mailboxes.length === 0) return [];
+    return readiness.domains
+      .filter((domain) => {
+        const overlapsMailbox = domain.mailboxes.some((mailbox) =>
+          selected.mailboxes.some((item) => item.id === mailbox.id),
+        );
+        const matchesDerivedDomain = selected.mailboxes.some((item) => mailboxDomain(item.address) === domain.domain);
+        return overlapsMailbox || matchesDerivedDomain;
+      })
+      .map((domain) => ({
+        domain,
+        matchedMailboxes: domain.mailboxes.filter(
+          (mailbox) =>
+            selected.mailboxes.some((item) => item.id === mailbox.id) ||
+            selected.mailboxes.some((item) => mailboxDomain(item.address) === mailboxDomain(mailbox.address)),
+        ),
+      }));
+  }, [readiness, selected]);
 
   async function openProduct(domain: AdminProductDomain): Promise<void> {
     setSelected(null);
@@ -322,7 +392,7 @@ export function AdminApp() {
                     <span className="admin-domain-copy">
                       <strong>{domain.name}</strong>
                       <span className="admin-meta">
-                        {domain.mailboxCount} mailbox{domain.mailboxCount === 1 ? "" : "s"} · {domain.unreadCount} unread
+                        {domain.mailboxCount} {domain.mailboxCount === 1 ? "mailbox" : "mailboxes"} · {domain.unreadCount} unread
                       </span>
                     </span>
                     {!domain.active && <Badge variant="warning">Disabled</Badge>}
@@ -379,6 +449,88 @@ export function AdminApp() {
                     </div>
                   ))}
                 </div>
+              </section>
+
+              <section className="admin-delivery-panel" aria-labelledby="delivery-readiness-heading">
+                <div className="admin-setup-head">
+                  <h3 id="delivery-readiness-heading">Delivery events</h3>
+                  <p>
+                    Email Sending events are subscribed per sending domain in the Cloudflare dashboard. Email Hub
+                    reads the subscribed queue; it can detect that events are not flowing but cannot verify the
+                    subscription configuration itself.
+                  </p>
+                </div>
+
+                {readinessLoading ? (
+                  <div className="loading-stack">
+                    <span />
+                    <span />
+                  </div>
+                ) : readinessError ? (
+                  <p className="admin-readiness-error">Delivery status is unavailable right now: {readinessError}</p>
+                ) : readiness ? (
+                  selected.mailboxes.length === 0 ? (
+                    <div className="admin-readiness-empty">
+                      <p>Add a mailbox to check delivery-event subscription status for its sending domain.</p>
+                    </div>
+                  ) : relevantReadiness.length === 0 ? (
+                    <div className="admin-readiness-empty">
+                      <p>
+                        No delivery-event tracking was found for this Product/Domain's sending domains. Delivery
+                        events are subscribed per sending domain in the Cloudflare dashboard.
+                      </p>
+                    </div>
+                  ) : (
+                    relevantReadiness.map(({ domain, matchedMailboxes: match }) => (
+                      <article key={domain.domain} className="admin-domain-readiness">
+                        <div className="admin-domain-readiness-head">
+                          <strong>{domain.domain}</strong>
+                          <Badge variant={readinessBadgeVariant(domain.status)}>
+                            {domainReadinessStatusLabel(domain.status)}
+                          </Badge>
+                        </div>
+                        <span className="admin-meta">
+                          {match.length} {match.length === 1 ? "mailbox" : "mailboxes"} ·{" "}
+                          {domain.outboundMessageCount} outbound · {domain.eventCount} event
+                          {domain.eventCount === 1 ? "" : "s"}
+                          {domain.lastEventAt
+                            ? ` · last event ${new Date(domain.lastEventAt).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}`
+                            : ""}
+                        </span>
+                        {domain.status === "events_received" ? (
+                          <p className="admin-readiness-ok">Events are flowing for this domain — no action needed.</p>
+                        ) : (
+                          <>
+                            <ol className="admin-readiness-steps">
+                              <li>
+                                Open Queues in the Cloudflare dashboard and select the{" "}
+                                <code>{readiness.queueName}</code> queue.
+                              </li>
+                              <li>
+                                Subscribe an Email Sending source for <code>{domain.domain}</code>.
+                              </li>
+                              <li>
+                                Select all six event types:{" "}
+                                {readiness.requiredEventTypes.map((type) => (
+                                  <span key={type} className="event-type-chip">
+                                    {type}
+                                  </span>
+                                ))}
+                              </li>
+                            </ol>
+                            <p className="admin-readiness-note">
+                              Email Hub detects{" "}
+                              {domain.status === "no_outbound"
+                                ? "no outbound messages yet for this domain — events only arrive once email is sent"
+                                : "that delivery events have not arrived for this domain"}
+                              , but it cannot verify whether the queue subscription is configured.
+                            </p>
+                          </>
+                        )}
+                      </article>
+                    ))
+                  )
+                ) : null}
               </section>
 
               <h3 className="admin-subhead">Mailboxes</h3>

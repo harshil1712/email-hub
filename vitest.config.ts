@@ -6,6 +6,7 @@ export default defineConfig({
     include: [
       "worker/**/*.test.ts",
       "src/lib/**/*.test.ts",
+      "src/components/**/*.{test,spec}.{ts,tsx}",
       "cli/**/*.test.ts",
     ],
   },

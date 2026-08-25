@@ -8,22 +8,24 @@ import {
 } from "./thread-schema";
 
 describe("ThreadAgent schema migrations", () => {
-  it("declares the current schema version as 5", () => {
-    expect(THREAD_SCHEMA_VERSION).toBe(5);
+  it("declares the current schema version as 6", () => {
+    expect(THREAD_SCHEMA_VERSION).toBe(6);
   });
 
-  it("has five versioned migrations targeting V1-V5 in order", () => {
-    expect(THREAD_SCHEMA_MIGRATIONS).toHaveLength(5);
+  it("has six versioned migrations targeting V1-V6 in order", () => {
+    expect(THREAD_SCHEMA_MIGRATIONS).toHaveLength(6);
     expect(THREAD_SCHEMA_MIGRATIONS[0].version).toBe(1);
     expect(THREAD_SCHEMA_MIGRATIONS[1].version).toBe(2);
     expect(THREAD_SCHEMA_MIGRATIONS[2].version).toBe(3);
     expect(THREAD_SCHEMA_MIGRATIONS[3].version).toBe(4);
     expect(THREAD_SCHEMA_MIGRATIONS[4].version).toBe(5);
+    expect(THREAD_SCHEMA_MIGRATIONS[5].version).toBe(6);
     expect(THREAD_SCHEMA_MIGRATIONS[0].statements.length).toBeGreaterThan(0);
     expect(THREAD_SCHEMA_MIGRATIONS[1].statements.length).toBeGreaterThan(0);
     expect(THREAD_SCHEMA_MIGRATIONS[2].statements.length).toBeGreaterThan(0);
     expect(THREAD_SCHEMA_MIGRATIONS[3].statements.length).toBeGreaterThan(0);
     expect(THREAD_SCHEMA_MIGRATIONS[4].statements.length).toBeGreaterThan(0);
+    expect(THREAD_SCHEMA_MIGRATIONS[5].statements.length).toBeGreaterThan(0);
   });
 
   it("creates every expected V1 table exactly once in the migration DDL", () => {
@@ -49,39 +51,55 @@ describe("ThreadAgent schema migrations", () => {
   it("returns ordered migration objects for a database at version 0", () => {
     const migrations = migrationsToApply(0);
     expect(Array.isArray(migrations)).toBe(true);
-    expect(migrations.map((m) => m.version)).toEqual([1, 2, 3, 4, 5]);
+    expect(migrations.map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6]);
     expect(migrations[0].statements.join("\n")).toContain("CREATE TABLE IF NOT EXISTS thread_state");
   });
 
   it("applies only the newer migrations when a database is at V1", () => {
     const migrations = migrationsToApply(1);
-    expect(migrations.map((m) => m.version)).toEqual([2, 3, 4, 5]);
+    expect(migrations.map((m) => m.version)).toEqual([2, 3, 4, 5, 6]);
     expect(migrations[0].statements.join("\n")).toContain("ADD COLUMN participant_address");
     expect(migrations[1].statements.join("\n")).toContain("ADD COLUMN state_rank");
     expect(migrations[2].statements.join("\n")).toContain("ADD COLUMN last_error_category");
     expect(migrations[3].statements.join("\n")).toContain("ADD COLUMN extraction_error");
+    expect(migrations[4].statements.join("\n")).toContain("ADD COLUMN sanitized_html");
   });
 
-  it("applies the V3, V4, and V5 migrations when a database is at V2", () => {
+  it("applies the V3, V4, V5, and V6 migrations when a database is at V2", () => {
     const migrations = migrationsToApply(2);
-    expect(migrations.map((m) => m.version)).toEqual([3, 4, 5]);
+    expect(migrations.map((m) => m.version)).toEqual([3, 4, 5, 6]);
     expect(migrations[0].statements.join("\n")).toContain("ADD COLUMN event_timestamp");
     expect(migrations[1].statements.join("\n")).toContain("ADD COLUMN last_error_category");
     expect(migrations[2].statements.join("\n")).toContain("ADD COLUMN html_kind");
+    expect(migrations[3].statements.join("\n")).toContain("ADD COLUMN sanitized_html");
   });
 
-  it("applies the V4 and V5 migrations when a database is at V3", () => {
+  it("applies the V4, V5, and V6 migrations when a database is at V3", () => {
     const migrations = migrationsToApply(3);
-    expect(migrations.map((m) => m.version)).toEqual([4, 5]);
+    expect(migrations.map((m) => m.version)).toEqual([4, 5, 6]);
     expect(migrations[0].statements.join("\n")).toContain("ADD COLUMN last_error_category");
     expect(migrations[1].statements.join("\n")).toContain("ADD COLUMN extraction_error");
+    expect(migrations[2].statements.join("\n")).toContain("ADD COLUMN sanitized_html");
   });
 
-  it("applies only the V5 migration when a database is at V4", () => {
+  it("applies the V5 and V6 migrations when a database is at V4", () => {
     const migrations = migrationsToApply(4);
-    expect(migrations.map((m) => m.version)).toEqual([5]);
+    expect(migrations.map((m) => m.version)).toEqual([5, 6]);
     expect(migrations[0].statements.join("\n")).toContain("ADD COLUMN html_kind");
     expect(migrations[0].statements.join("\n")).toContain("ADD COLUMN extraction_error");
+    expect(migrations[1].statements.join("\n")).toContain("ADD COLUMN sanitized_html");
+  });
+
+  it("applies only the V6 migration when a database is at V5", () => {
+    const migrations = migrationsToApply(5);
+    expect(migrations.map((m) => m.version)).toEqual([6]);
+    const ddl = migrations[0].statements.join("\n");
+    expect(ddl).toContain("ADD COLUMN sanitized_html");
+    expect(ddl).toContain("ADD COLUMN sanitized_html_policy_version");
+    expect(ddl).toContain("ADD COLUMN sanitized_at");
+    expect(ddl).toContain(
+      "UPDATE messages SET html_kind = 'untrusted_inbound' WHERE html IS NOT NULL AND html_kind IS NULL",
+    );
   });
 
   it("returns no migrations when the database is already at the current version", () => {
@@ -138,5 +156,12 @@ describe("ThreadAgent schema migrations", () => {
     const ddl = THREAD_SCHEMA_MIGRATIONS[4].statements.join("\n");
     expect(ddl).toMatch(/ALTER TABLE attachments ADD COLUMN extraction_error TEXT/);
     expect(ddl).toMatch(/ALTER TABLE messages ADD COLUMN html_kind TEXT/);
+  });
+
+  it("adds cached sanitized HTML columns in the V6 migration", () => {
+    const ddl = THREAD_SCHEMA_MIGRATIONS[5].statements.join("\n");
+    expect(ddl).toMatch(/ALTER TABLE messages ADD COLUMN sanitized_html TEXT/);
+    expect(ddl).toMatch(/ALTER TABLE messages ADD COLUMN sanitized_html_policy_version TEXT/);
+    expect(ddl).toMatch(/ALTER TABLE messages ADD COLUMN sanitized_at INTEGER/);
   });
 });

@@ -66,7 +66,7 @@ wrangler.jsonc           Cloudflare bindings and deployment configuration
 - The target design uses one base Agents SDK instance per email thread, with custom SQLite tables for canonical normalized messages and thread-local coordination. A mailbox-scoped ingress Agent handles unsigned or unresolved inbound mail.
 - Use a custom `EmailResolver` composed after secure signed-reply resolution: verified replies may route to a thread Agent, while all other enabled-mailbox traffic routes through the mailbox ingress Agent. Never trust unsigned Agent routing headers.
 - D1 stores shared workspace, Product/Domain, and mailbox configuration, plus the thread directory, routing metadata, audit records, and bounded global projections; it is not the canonical message-body store.
-- R2 stores raw MIME and future attachment data.
+- R2 stores raw MIME, attachment bodies, and approved outbound payload snapshots.
 - Keep domain email records in custom Agent SQLite tables rather than generic Think Session messages.
 - AI-generated drafts are ephemeral. Persist an exact human-approved outbound send intent for idempotent delivery, and add an outbound message to the canonical conversation only after Email Service accepts it.
 - Keep AI drafts human-approved. Do not add autonomous sending without an explicit requirement.
@@ -116,8 +116,9 @@ Generate the route tree with `npm run typecheck` or `npm run build`. Generate Wo
 ## Outbound HTML and attachments
 
 - React Email renders ONLY outbound HTML from the immutable approved send payload, deterministically and before serialization so the exact HTML is part of the idempotency hash. It is never an inbound parser or an inbound HTML sanitizer; postal-mime remains the inbound parser.
-- Received inbound HTML stays untrusted and is not rendered until a rigorously tested sanitizer is wired.
+- Received inbound HTML stays untrusted. It is sanitized server-side under versioned policy v1, cached in ThreadAgent SQLite, and served on demand. The client renders sanitized HTML only in a sandboxed no-referrer iframe with external resources and images blocked; plain text remains the default view. Raw inbound HTML is never rendered.
 - Attachment bytes live in R2, never in ThreadAgent SQLite. Extraction applies bounded count/per-file/total limits and records SHA-256 checksums and safe extraction-error categories.
+- Outbound attachments use mailbox-scoped immutable R2 objects and typed checksum handles. The approved send-intent payload snapshot includes the exact handles and checksums, and the payload hash covers them so retries, reconcile, and resubmit reuse the exact same bytes. A 32-count and conservative 5 MiB total message/attachment bound is enforced before Email Service is called.
 - Downloads always pass through an authenticated, thread/mailbox-authorized endpoint that verifies attachment ownership before returning an R2 pointer; never expose raw R2 URLs. Use nosniff/CSP, sanitize filenames, and serve active/unknown types as `application/octet-stream`. Inline preview is limited to an explicit PNG/JPEG/GIF/WebP/PDF allowlist.
 
 ## Database Changes
@@ -134,7 +135,7 @@ Generate the route tree with `npm run typecheck` or `npm run build`. Generate Wo
 - Use Kumo components for controls and interactive primitives.
 - Preserve the established editorial, operational-inbox visual language.
 - Maintain desktop and mobile layouts.
-- Render plain text email bodies by default. Sanitize any HTML before rendering it.
+- Render plain text email bodies by default. Inbound HTML is sanitized server-side; the client renders it only through a sandboxed no-referrer iframe with external resources blocked.
 - Clear stale thread data while navigating or after failed requests.
 - Keep browser-visible errors concise and log implementation details server-side.
 

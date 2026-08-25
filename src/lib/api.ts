@@ -41,6 +41,20 @@ export interface AttachmentView {
   extractionError: string | null;
 }
 
+/**
+ * Typed handle for an uploaded outbound attachment. The client stores handles
+ * and submits them with send/compose/prepare requests; the Worker verifies the
+ * mailbox-scoped R2 object key and exact checksum at send time.
+ */
+export interface AttachmentHandle {
+  objectKey: string;
+  filename: string;
+  mimeType: string;
+  size: number;
+  checksum: string;
+  disposition: "attachment";
+}
+
 export interface MessageView {
   id: string;
   direction: "inbound" | "outbound";
@@ -51,8 +65,14 @@ export interface MessageView {
   status: "received" | "pending" | "sent" | "failed";
   occurredAt: string;
   attachments: AttachmentView[];
-  /** NULL / 'untrusted_inbound' HTML is never rendered by the client. */
-  htmlKind: "untrusted_inbound" | "approved_outbound" | null;
+  /**
+   * Availability marker for renderable HTML.
+   * - `approved_outbound`: exact outbound React Email payload (rendered directly).
+   * - `sanitized_inbound`: inbound HTML is available via the on-demand HTML endpoint.
+   * - `null`: no renderable HTML.
+   * Raw inbound HTML is never rendered by the client.
+   */
+  htmlKind: "approved_outbound" | "sanitized_inbound" | null;
 }
 
 export interface ThreadDetail extends ThreadSummary {
@@ -73,6 +93,7 @@ export interface ReplyInput {
   idempotencyKey: string;
   basedOnContentRevision: number;
   latestMessageId?: string | null;
+  attachments?: AttachmentHandle[];
 }
 
 export interface ComposeInput {
@@ -81,6 +102,7 @@ export interface ComposeInput {
   subject: string;
   body: string;
   idempotencyKey: string;
+  attachments?: AttachmentHandle[];
 }
 
 export interface SendIntentResult {
@@ -104,6 +126,7 @@ export interface PrepareReplyResult {
     to: string;
     subject: string;
     text: string;
+    attachments: AttachmentHandle[];
   };
 }
 
@@ -125,6 +148,88 @@ export interface SearchResponse {
   results: SearchResult[];
   fullBodyAvailable: boolean;
   nextCursor: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// Outbound delivery status (thread deliveries read).
+// ---------------------------------------------------------------------------
+
+export type DeliveryState =
+  | "accepted"
+  | "deferred"
+  | "delivered"
+  | "bounced"
+  | "failed"
+  | "rejected"
+  | "complained"
+  | "awaiting_events";
+
+/**
+ * Per-recipient delivery status. A missing delivery row is represented ONLY as
+ * `awaiting_events` (never an invented provider state); existing `accepted`
+ * rows remain `accepted`.
+ */
+export interface RecipientDelivery {
+  recipientType: "to" | "cc" | "bcc";
+  address: string;
+  displayName: string | null;
+  state: DeliveryState;
+  terminal: boolean;
+  providerEventId: string | null;
+  eventTimestamp: string | null;
+}
+
+export interface OutboundDeliveryMessage {
+  messageId: string;
+  threadSeq: number;
+  providerMessageId: string | null;
+  occurredAt: string;
+  /**
+   * True when a provider message id exists but no visible recipient has a
+   * provider event yet; the app cannot confirm queue-subscription state, only
+   * the absence of events.
+   */
+  awaitingEvents: boolean;
+  recipients: RecipientDelivery[];
+}
+
+export interface DeliveryStatusResponse {
+  threadId: string;
+  mailboxId: string;
+  messages: OutboundDeliveryMessage[];
+}
+
+// ---------------------------------------------------------------------------
+// Admin delivery-readiness (operator guidance, read-only).
+// ---------------------------------------------------------------------------
+
+export const DELIVERY_EVENT_SUFFIXES = [
+  "message.delivered",
+  "message.deferred",
+  "message.bounced",
+  "message.failed",
+  "message.rejected",
+  "message.complained",
+] as const;
+
+export type DeliveryReadinessStatus = "no_outbound" | "awaiting_events" | "events_received";
+
+export interface DeliveryReadinessDomain {
+  domain: string;
+  status: DeliveryReadinessStatus;
+  mailboxes: Array<{ id: string; address: string; name: string }>;
+  /** Outbound messages (one per accepted send/outbound route) for this domain. */
+  outboundMessageCount: number;
+  /** Received Email Sending lifecycle-event receipts for this domain. */
+  eventCount: number;
+  lastEventAt: string | null;
+}
+
+export interface AdminDeliveryReadinessResponse {
+  queueName: "email-hub-email-events";
+  manualSetup: true;
+  requiredEventTypes: typeof DELIVERY_EVENT_SUFFIXES;
+  domains: DeliveryReadinessDomain[];
 }
 
 // ---------------------------------------------------------------------------

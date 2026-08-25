@@ -1,5 +1,9 @@
 # Email Hub Roadmap
 
+For prioritized, implementation-ready detail on the remaining functionality,
+see [PRODUCT_PLAN.md](./PRODUCT_PLAN.md). The next implementation is the P0
+delivery-status UI (with domain event-subscription readiness).
+
 ## Implemented core
 
 - Unified inbox across product mailboxes
@@ -9,7 +13,9 @@
 - D1 thread directory, routing metadata, audit records, and bounded projections
 - Raw MIME storage in R2
 - AI-generated reply drafts
-- Human-approved outbound replies
+- Human-approved outbound replies and new-message composition
+- Outbound attachment uploads in compose and reply (mailbox-scoped immutable R2 objects, checksum handles included in approved payload hashes, 32-count / 5 MiB bounds)
+- Server-side sanitized inbound HTML rendering (versioned v1 policy, cached in ThreadAgent SQLite, sandboxed iframe)
 - Responsive desktop and mobile interface
 
 The bullets above describe the current implementation. Legacy D1 message rows
@@ -69,8 +75,8 @@ D1), then marking the owning Product/Domain as routing/sending onboarded in the 
 - [x] Store attachment bodies in R2 with deterministic, immutable keys before Agent commit.
 - [x] Add authorized, thread/mailbox-scoped download and preview endpoints (nosniff/CSP, octet-stream for active/unknown types, audit without content).
 - [x] Render safe attachment previews (PNG/JPEG/GIF/WebP/PDF allowlist) and downloads with responsive attachment UI.
-- [ ] Outbound attachment uploads / composer UI (payload metadata + checksum resolution machinery is in place; UI deferred).
-- [ ] Inbound HTML sanitization and rendering (postal-mime stays the parser; received HTML is never rendered until a rigorously tested sanitizer is wired).
+- [x] Outbound attachment uploads / composer UI (mailbox-scoped immutable R2 objects; checksum handles in approved payload hashes; 32-count and 5 MiB total bounds; retries/reconcile reuse exact bytes).
+- [x] Inbound HTML sanitization and rendering (postal-mime stays the parser; received HTML is rendered only through a versioned server-side sanitizer and a sandboxed iframe).
 
 Complete when inbound attachments can be viewed without exposing raw R2 objects.
 
@@ -122,7 +128,7 @@ object, and orphans are surfaced rather than deleted while fresh or uncertain.
 - Add pagination and full-text search.
 - Support CC, BCC, and multiple participants.
 - Improve RFC email threading with `References` handling.
-- Show HTML email safely after sanitization. Outbound replies already render app-controlled React Email HTML from the immutable approved payload; inbound received HTML remains untrusted and is not rendered until a rigorously tested sanitizer is added (React Email is never an inbound parser or sanitizer).
+- Show HTML email safely after sanitization. Outbound replies render app-controlled React Email HTML from the immutable approved payload; inbound received HTML is sanitized server-side under versioned v1, cached in ThreadAgent SQLite, served on demand, and rendered opt-in in a sandboxed no-referrer iframe with external resources and images blocked. React Email is never an inbound parser or sanitizer.
 - Add empty, offline, and error recovery states.
 
 ## AI Features

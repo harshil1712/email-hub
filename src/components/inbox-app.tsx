@@ -17,9 +17,12 @@ import {
   SparkleIcon,
   XIcon,
 } from "@phosphor-icons/react";
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 
-import type { AttachmentView, ComposeInput, ComposeResult, DraftResponse, MailboxSummary, MessageView, ProductDomainSummary, ReplyInput, SearchResponse, SearchResult, SendIntentResult, ThreadDetail, ThreadSummary } from "../lib/api";
+import type { AttachmentHandle, AttachmentView, ComposeInput, ComposeResult, DeliveryStatusResponse, DraftResponse, MailboxSummary, MessageView, ProductDomainSummary, ReplyInput, SearchResponse, SearchResult, SendIntentResult, ThreadDetail, ThreadSummary } from "../lib/api";
+import { AttachmentComposer, attachmentTotalBytes, formatBytes, selectAttachmentsForUpload, type PendingAttachment } from "./attachment-composer";
+import { DeliveryBadge, DeliveryBreakdown } from "./delivery-status";
+import { SafeHtmlFrame } from "./safe-html-frame";
 import { ThemeSwitcher } from "./theme-switcher";
 
 interface InboxAppProps {
@@ -48,13 +51,6 @@ function initials(name: string | null, address: string): string {
     .slice(0, 2)
     .map((part) => part[0]?.toUpperCase())
     .join("");
-}
-
-function formatBytes(bytes: number | null): string {
-  if (bytes === null || bytes < 0) return "";
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 /** True when a MIME type is in the safe inline preview allowlist. */
@@ -93,6 +89,8 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
   const [fullBodyAvailable, setFullBodyAvailable] = useState(true);
   const [searching, setSearching] = useState(false);
   const [detail, setDetail] = useState<ThreadDetail | null>(null);
+  const [deliveries, setDeliveries] = useState<DeliveryStatusResponse | null>(null);
+  const [deliveryError, setDeliveryError] = useState(false);
   const [productDomain, setProductDomain] = useState("all");
   const [query, setQuery] = useState("");
   const [reply, setReply] = useState("");
@@ -104,6 +102,7 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
   const searchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [preview, setPreview] = useState<{ url: string; name: string | null; mimeType: string } | null>(null);
   const [htmlBodies, setHtmlBodies] = useState<Record<string, string>>({});
+  const [loadedHtmlKinds, setLoadedHtmlKinds] = useState<Record<string, "approved_outbound" | "sanitized_inbound">>({});
   const [renderedHtml, setRenderedHtml] = useState<Record<string, boolean>>({});
   const [expandedMessages, setExpandedMessages] = useState<Record<string, boolean>>({});
   const [composeOpen, setComposeOpen] = useState(false);
@@ -113,7 +112,9 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
   const [composeBody, setComposeBody] = useState("");
   const [composeSending, setComposeSending] = useState(false);
   const [composeNotice, setComposeNotice] = useState<string | null>(null);
+  const [composeAttachments, setComposeAttachments] = useState<PendingAttachment[]>([]);
   const composeKey = useRef<string | null>(null);
+  const [replyAttachments, setReplyAttachments] = useState<PendingAttachment[]>([]);
 
   useEffect(() => {
     let active = true;
@@ -189,9 +190,21 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
   useEffect(() => {
     if (!selectedThreadId) {
       setDetail(null);
+      setDeliveries(null);
+      setDeliveryError(false);
+      setReplyAttachments([]);
+      setHtmlBodies({});
+      setLoadedHtmlKinds({});
+      setRenderedHtml({});
       return;
     }
     setDetail(null);
+    setDeliveries(null);
+    setDeliveryError(false);
+    setReplyAttachments([]);
+    setHtmlBodies({});
+    setLoadedHtmlKinds({});
+    setRenderedHtml({});
     let active = true;
     api<ThreadDetail>(`/api/threads/${selectedThreadId}`)
       .then((thread) => {
@@ -214,10 +227,28 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
         setDetail(null);
         setNotice(error.message);
       });
+    // Fetched concurrently but independently: a delivery failure must never
+    // hide the thread — it only degrades the delivery status surface.
+    api<DeliveryStatusResponse>(`/api/threads/${selectedThreadId}/deliveries`)
+      .then((deliveryStatus) => {
+        if (!active) return;
+        setDeliveries(deliveryStatus);
+      })
+      .catch(() => {
+        if (!active) return;
+        setDeliveries(null);
+        setDeliveryError(true);
+      });
     return () => {
       active = false;
     };
   }, [selectedThreadId]);
+
+  const deliveryByMessageId = useMemo(() => {
+    const index = new Map<string, DeliveryStatusResponse["messages"][number]>();
+    for (const delivery of deliveries?.messages ?? []) index.set(delivery.messageId, delivery);
+    return index;
+  }, [deliveries]);
 
   const searchingActive = query.trim().length > 0;
   const visibleThreads = searchingActive
@@ -269,15 +300,22 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
     setPreview(null);
   }
 
-  /** Loads renderable (approved outbound) HTML for a message. Never inbound HTML. */
+  /** Loads renderable HTML for a message (approved outbound or sanitized inbound). */
   async function loadMessageHtml(message: MessageView): Promise<void> {
     if (!detail || htmlBodies[message.id] !== undefined) return;
     try {
       const result = await api<{ html: string | null; htmlKind: string | null }>(
         `/api/threads/${detail.id}/messages/${message.id}/html`,
       );
-      if (result.html && result.htmlKind === "approved_outbound") {
+      if (
+        result.html &&
+        (result.htmlKind === "approved_outbound" || result.htmlKind === "sanitized_inbound")
+      ) {
         setHtmlBodies((prev) => ({ ...prev, [message.id]: result.html! }));
+        setLoadedHtmlKinds((prev) => ({
+          ...prev,
+          [message.id]: result.htmlKind as "approved_outbound" | "sanitized_inbound",
+        }));
       }
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Unable to load message HTML");
@@ -300,16 +338,28 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
           idempotencyKey,
           basedOnContentRevision: detail.contentRevision,
           latestMessageId: detail.messages[detail.messages.length - 1]?.id ?? null,
+          attachments: replyAttachments
+            .filter((a): a is PendingAttachment & { status: "done"; handle: AttachmentHandle } =>
+              a.status === "done" && a.handle !== null && a.context === detail.id,
+            )
+            .map((a) => a.handle),
         } satisfies ReplyInput),
       });
       setReply("");
+      setReplyAttachments([]);
       replyKey.current = null;
       setNotice("Reply sent");
       const updatedThread = await api<ThreadDetail>(`/api/threads/${detail.id}`);
       setDetail(updatedThread);
+      setDeliveryError(false);
       setExpandedMessages(
         Object.fromEntries(updatedThread.messages.map((message, index) => [message.id, index === updatedThread.messages.length - 1])),
       );
+      // Refreshed independently so a delivery refresh failure never makes the
+      // accepted send look failed; it only surfaces the unavailable note.
+      void api<DeliveryStatusResponse>(`/api/threads/${detail.id}/deliveries`)
+        .then((deliveryStatus) => setDeliveries(deliveryStatus))
+        .catch(() => setDeliveryError(true));
     } catch (error) {
       // 503 means the provider acceptance is uncertain: surface an explicit
       // "do not send again automatically" message and do NOT auto-retry.
@@ -329,6 +379,7 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
     if (composeSending) return;
     setComposeOpen(false);
     setComposeNotice(null);
+    setComposeAttachments([]);
   }
 
   async function sendNewEmail(event: FormEvent): Promise<void> {
@@ -348,12 +399,18 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
           subject: composeSubject,
           body: composeBody,
           idempotencyKey,
+          attachments: composeAttachments
+            .filter((a): a is PendingAttachment & { status: "done"; handle: AttachmentHandle } =>
+              a.status === "done" && a.handle !== null && a.context === composeMailboxId,
+            )
+            .map((a) => a.handle),
         } satisfies ComposeInput),
       });
       setComposeOpen(false);
       setComposeTo("");
       setComposeSubject("");
       setComposeBody("");
+      setComposeAttachments([]);
       composeKey.current = null;
       const threadRows = await api<ThreadSummary[]>(
         `/api/threads${productDomain === "all" ? "" : `?productDomain=${productDomain}`}`,
@@ -365,6 +422,116 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
     } finally {
       setComposeSending(false);
     }
+  }
+
+  function createAttachmentFormData(file: File): FormData {
+    const formData = new FormData();
+    formData.append("file", file);
+    return formData;
+  }
+
+  function handleReplyFileSelect(files: FileList | null): void {
+    if (!files || files.length === 0) return;
+    const { accepted, rejected } = selectAttachmentsForUpload(
+      Array.from(files),
+      replyAttachments.length,
+      attachmentTotalBytes(replyAttachments),
+    );
+    if (rejected.length > 0) {
+      setNotice(rejected.map((item) => `${item.file.name}: ${item.reason}`).join("; "));
+    }
+    if (accepted.length === 0 || !detail) return;
+    replyKey.current = null;
+    const newAttachments: PendingAttachment[] = accepted.map((file) => ({
+      clientId: crypto.randomUUID(),
+      file,
+      handle: null,
+      status: "pending",
+      error: null,
+      context: detail.id,
+    }));
+    setReplyAttachments((current) => [...current, ...newAttachments]);
+    for (const attachment of newAttachments) {
+      void uploadReplyAttachment(attachment.clientId, attachment.file);
+    }
+  }
+
+  async function uploadReplyAttachment(clientId: string, file: File): Promise<void> {
+    if (!detail) return;
+    setReplyAttachments((current) =>
+      current.map((a) => (a.clientId === clientId ? { ...a, status: "uploading" } : a)),
+    );
+    try {
+      const handle = await api<AttachmentHandle>(`/api/threads/${detail.id}/attachments`, {
+        method: "POST",
+        body: createAttachmentFormData(file),
+      });
+      setReplyAttachments((current) =>
+        current.map((a) => (a.clientId === clientId ? { ...a, status: "done", handle } : a)),
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Upload failed";
+      setReplyAttachments((current) =>
+        current.map((a) => (a.clientId === clientId ? { ...a, status: "error", error: message } : a)),
+      );
+    }
+  }
+
+  function removeReplyAttachment(clientId: string): void {
+    replyKey.current = null;
+    setReplyAttachments((current) => current.filter((a) => a.clientId !== clientId));
+  }
+
+  function handleComposeFileSelect(files: FileList | null): void {
+    if (!files || files.length === 0) return;
+    const { accepted, rejected } = selectAttachmentsForUpload(
+      Array.from(files),
+      composeAttachments.length,
+      attachmentTotalBytes(composeAttachments),
+    );
+    if (rejected.length > 0) {
+      setComposeNotice(rejected.map((item) => `${item.file.name}: ${item.reason}`).join("; "));
+    }
+    if (accepted.length === 0) return;
+    composeKey.current = null;
+    const newAttachments: PendingAttachment[] = accepted.map((file) => ({
+      clientId: crypto.randomUUID(),
+      file,
+      handle: null,
+      status: "pending",
+      error: null,
+      context: composeMailboxId,
+    }));
+    setComposeAttachments((current) => [...current, ...newAttachments]);
+    for (const attachment of newAttachments) {
+      void uploadComposeAttachment(attachment.clientId, attachment.file);
+    }
+  }
+
+  async function uploadComposeAttachment(clientId: string, file: File): Promise<void> {
+    if (!composeMailboxId) return;
+    setComposeAttachments((current) =>
+      current.map((a) => (a.clientId === clientId ? { ...a, status: "uploading" } : a)),
+    );
+    try {
+      const handle = await api<AttachmentHandle>(`/api/compose/${encodeURIComponent(composeMailboxId)}/attachments`, {
+        method: "POST",
+        body: createAttachmentFormData(file),
+      });
+      setComposeAttachments((current) =>
+        current.map((a) => (a.clientId === clientId ? { ...a, status: "done", handle } : a)),
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Upload failed";
+      setComposeAttachments((current) =>
+        current.map((a) => (a.clientId === clientId ? { ...a, status: "error", error: message } : a)),
+      );
+    }
+  }
+
+  function removeComposeAttachment(clientId: string): void {
+    composeKey.current = null;
+    setComposeAttachments((current) => current.filter((a) => a.clientId !== clientId));
   }
 
   return (
@@ -528,10 +695,17 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
                 <Badge variant="secondary">AI</Badge>
               </div>
 
+              {deliveryError && (
+                <p className="delivery-unavailable-note" role="note">
+                  Delivery status is unavailable right now.
+                </p>
+              )}
+
               <div className="message-stack">
                 {detail.messages.map((message) => {
                   const mine = message.direction === "outbound";
-                  const hasHtml = message.htmlKind === "approved_outbound";
+                  const delivery = mine ? deliveryByMessageId.get(message.id) : undefined;
+                  const hasHtml = message.htmlKind === "approved_outbound" || message.htmlKind === "sanitized_inbound";
                   const showHtml = hasHtml && renderedHtml[message.id];
                   const expanded = expandedMessages[message.id] ?? true;
                   return (
@@ -550,6 +724,7 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
                           <div className="message-sender-line">
                             <strong>{mine ? detail.mailboxName : detail.participantName || detail.participantAddress}</strong>
                             <span className="message-direction">{mine ? "Sent" : "Received"}</span>
+                            {mine && delivery && <DeliveryBadge recipients={delivery.recipients} />}
                           </div>
                           {expanded ? (
                             <>
@@ -569,11 +744,19 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
                       </button>
                       {expanded && <div className="message-content">
                         {showHtml && htmlBodies[message.id] ? (
-                          <div
-                            className="message-html"
-                            // Only server-verified approved outbound HTML is rendered.
-                            dangerouslySetInnerHTML={{ __html: htmlBodies[message.id] }}
-                          />
+                          loadedHtmlKinds[message.id] === "approved_outbound" ? (
+                            <div
+                              className="message-html"
+                              // Only server-verified approved outbound HTML is rendered directly.
+                              dangerouslySetInnerHTML={{ __html: htmlBodies[message.id] }}
+                            />
+                          ) : (
+                            <SafeHtmlFrame
+                              className="message-html-frame"
+                              html={htmlBodies[message.id]}
+                              title={`Sanitized HTML view for message ${message.id}`}
+                            />
+                          )
                         ) : (
                           <p>{message.textBody}</p>
                         )}
@@ -637,6 +820,7 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
                           })}
                           </div>
                         )}
+                        {mine && delivery && <DeliveryBreakdown message={delivery} />}
                       </div>}
                     </article>
                   );
@@ -690,9 +874,19 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
                   }}
                   rows={4}
                 />
+                <div className="composer-attachments">
+                  <AttachmentComposer
+                    id="reply-attachments"
+                    label="Attach files to reply"
+                    attachments={replyAttachments}
+                    disabled={sending}
+                    onSelect={handleReplyFileSelect}
+                    onRemove={removeReplyAttachment}
+                  />
+                </div>
                 <div className="composer-actions">
                   <span><SparkleIcon size={13} /> AI suggestions require your approval</span>
-                  <Button type="submit" disabled={!reply.trim() || sending}>
+                  <Button type="submit" disabled={!reply.trim() || sending || replyAttachments.some((a) => a.status !== "done")}>
                     <PaperPlaneTiltIcon size={15} weight="fill" /> {sending ? "Sending" : "Send reply"}
                   </Button>
                 </div>
@@ -720,7 +914,7 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
                 <span>From</span>
                 <select
                   value={composeMailboxId}
-                  onChange={(event) => { setComposeMailboxId(event.target.value); composeChanged(); }}
+                  onChange={(event) => { setComposeMailboxId(event.target.value); composeChanged(); setComposeAttachments([]); }}
                   disabled={composeSending}
                 >
                   {mailboxes.map((mailbox) => <option key={mailbox.id} value={mailbox.id}>{mailbox.name} — {mailbox.address}</option>)}
@@ -755,10 +949,18 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
                 rows={12}
                 disabled={composeSending}
               />
+              <AttachmentComposer
+                id="compose-attachments"
+                label="Attach files to email"
+                attachments={composeAttachments}
+                disabled={composeSending}
+                onSelect={handleComposeFileSelect}
+                onRemove={removeComposeAttachment}
+              />
             </div>
             <footer className="compose-actions">
               <span><EnvelopeSimpleIcon size={14} /> A new thread appears after the provider accepts the message.</span>
-              <Button type="submit" disabled={composeSending || !composeMailboxId || !composeTo.trim() || !composeSubject.trim() || !composeBody.trim()}>
+              <Button type="submit" disabled={composeSending || !composeMailboxId || !composeTo.trim() || !composeSubject.trim() || !composeBody.trim() || composeAttachments.some((a) => a.status !== "done")}>
                 <PaperPlaneTiltIcon size={15} weight="fill" /> {composeSending ? "Sending" : "Send email"}
               </Button>
             </footer>

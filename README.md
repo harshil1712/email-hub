@@ -26,7 +26,10 @@ not create a separate tenant or inbox for each user.
 - Audited outbound reply actions
 - Product/Domain and mailbox administration at `/admin` (create/edit, enable/disable, onboarding state, safe deletion)
 - Inbound routing and outbound sending gated on the owning Product/Domain's active and onboarding state
+- Compose new outbound conversations from the inbox
 - Inbound attachment extraction (bounded count/size limits, SHA-256 checksums, deterministic R2 storage) with authorized, thread-scoped download/preview endpoints
+- Outbound attachment uploads in compose and reply, using mailbox-scoped immutable R2 objects and checksum handles included in the approved payload hash
+- Server-side sanitized inbound HTML rendering (opt-in, sandboxed no-referrer iframe with external resources and images blocked; plain text default)
 - Deterministic React Email outbound HTML, rendered from the immutable approved payload and stored on the canonical message only after Email Service accepts the send
 
 Email sending is disabled by default.
@@ -383,11 +386,15 @@ Released under the [MIT License](./LICENSE).
 This is an MVP. Mailbox configuration now works through the `/admin` Product/Domain
 and mailbox management UI. Inbound attachments are extracted with bounded
 limits, checksums, and authorized download/preview endpoints; plain text remains
-the default message view. Outbound replies are rendered to HTML with React Email
-from the immutable approved payload; the plain-text alternative is always sent
-alongside. Still intentionally omitted: outbound attachment uploads/composer UI,
-inbound HTML sanitization/rendering (received HTML is never rendered), delivery-event
-subscriptions, team assignment, and autonomous replies.
+the default message view. Outbound replies and composed messages support
+attachments using mailbox-scoped immutable R2 objects and checksum handles that
+are part of the approved payload hash. Outbound replies are rendered to HTML with
+React Email from the immutable approved payload; the plain-text alternative is
+always sent alongside. Inbound HTML is sanitized server-side under versioned
+policy v1, cached in ThreadAgent SQLite, and rendered opt-in inside a sandboxed
+no-referrer iframe with external resources and images blocked. Still
+intentionally omitted: persistent drafts, delivery-event subscriptions, team
+assignment, and autonomous replies.
 
 Canonical normalized messages and approved send intents live in custom SQLite
 tables owned by one base Agents SDK instance per thread. A mailbox ingress Agent

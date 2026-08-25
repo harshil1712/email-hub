@@ -16,6 +16,7 @@ export const API_SCOPES = [
   "config:manage",
   "tokens:manage",
   "audit:read",
+  "bcc:read",
 ] as const;
 
 export type ApiScope = (typeof API_SCOPES)[number];

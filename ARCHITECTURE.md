@@ -529,12 +529,15 @@ The client submits the exact edited payload, stable idempotency key, and
 actor identity; actor fields from the client are never trusted. The
 ThreadAgent:
 
-1. validates recipients, body bounds, mailbox sender identity, and content
-   revision
-2. computes a body/payload hash
-3. returns the existing result for the same key and same payload
-4. rejects the same key with a different payload
-5. transactionally inserts an `approved` send intent and audit outbox event
+1. validates recipients, body bounds, mailbox sender identity, content
+   revision, and any attachment handles
+2. verifies that attachment handles belong to the thread's mailbox and enforces
+   the conservative count/total budget
+3. computes a body/payload hash that covers the exact attachment handles and
+   checksums
+4. returns the existing result for the same key and same payload
+5. rejects the same key with a different payload
+6. transactionally inserts an `approved` send intent and audit outbox event
 
 Persisting this approved command is required for safe retries. It is not stored
 as a message and does not appear in conversation history.
@@ -592,15 +595,24 @@ Inbound raw MIME is preserved before attachment extraction. Each extracted
 attachment receives a deterministic R2 key and checksum. Agent SQLite stores
 only metadata and extraction state.
 
+Outbound attachments are uploaded to immutable, mailbox-scoped R2 objects
+keyed by SHA-256 checksum. The approved send-intent payload snapshot includes
+the exact attachment handles and checksums, and the payload hash covers them so
+retries, reconcile, and resubmit reuse the exact same bytes. A 32-count and
+conservative 5 MiB total message/attachment bound is enforced before Email
+Service is called.
+
 Downloads always pass through an authenticated Worker endpoint that verifies
 the thread/mailbox relationship before reading R2. Responses use safe content
 types and `Content-Disposition`; active content is never rendered inline by
 default.
 
-Plain text is the default message view. Stored HTML remains untrusted and must
-be sanitized with a versioned policy before rendering. Remote images, scripts,
-forms, event handlers, and unsafe links remain blocked unless an explicit
-security design permits them.
+Plain text is the default message view. Inbound HTML is untrusted; it is
+sanitized server-side under versioned policy v1, cached in ThreadAgent SQLite,
+and served on demand. The client renders sanitized inbound HTML only in a
+sandboxed no-referrer iframe with external resources, images, scripts, forms,
+and unsafe links blocked. Raw inbound HTML is never rendered. React Email
+remains outbound-only.
 
 ## 15. Search
 

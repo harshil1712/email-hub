@@ -5,7 +5,7 @@
  * conversation for one D1 thread.
  */
 
-export const THREAD_SCHEMA_VERSION = 5;
+export const THREAD_SCHEMA_VERSION = 6;
 
 /**
  * A single versioned schema migration. `version` is the schema version the
@@ -229,12 +229,28 @@ export const THREAD_SCHEMA_MIGRATIONS: ThreadSchemaMigration[] = [
       `ALTER TABLE attachments ADD COLUMN extraction_error TEXT`,
       // Discriminates the trust domain of `messages.html`:
       // - NULL / 'untrusted_inbound': raw inbound HTML, must be sanitized before
-      //   rendering (never rendered directly this phase).
+      //   rendering (never rendered raw).
       // - 'approved_outbound': the exact HTML derived from the immutable approved
       //   send payload (React Email), stored only after Email Service accepts the
       //   send. It is a trusted app-controlled derivation and may be rendered
       //   without re-sanitization.
       `ALTER TABLE messages ADD COLUMN html_kind TEXT`,
+    ],
+  },
+  {
+    version: 6,
+    statements: [
+      // Cached server-sanitized inbound HTML plus the policy version and
+      // timestamp that produced it. Raw inbound HTML stays in `messages.html`
+      // and is never served; these columns let the ThreadAgent lazily sanitize
+      // pre-v6 rows on first HTML read and avoid re-sanitizing on every view.
+      `ALTER TABLE messages ADD COLUMN sanitized_html TEXT`,
+      `ALTER TABLE messages ADD COLUMN sanitized_html_policy_version TEXT`,
+      `ALTER TABLE messages ADD COLUMN sanitized_at INTEGER`,
+      // Rows created before the V5 `html_kind` column existed may have raw
+      // inbound HTML stored with a NULL `html_kind`. Mark them as untrusted so
+      // the lazy-read path sanitizes them instead of returning null forever.
+      `UPDATE messages SET html_kind = 'untrusted_inbound' WHERE html IS NOT NULL AND html_kind IS NULL`,
     ],
   },
 ];

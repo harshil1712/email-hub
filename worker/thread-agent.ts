@@ -1,6 +1,6 @@
 import { Agent, callable } from "agents";
 import type { AgentEmail } from "agents/email";
-import { isAutoReplyEmail } from "agents/email";
+import { isAutoReplyEmail, signAgentHeaders } from "agents/email";
 import { and, eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/d1";
 import { generateText } from "ai";
@@ -70,8 +70,26 @@ import {
   sanitizeAttachmentFilename,
   type AttachmentExtractionPlan,
 } from "./attachments";
+import {
+  buildEmailServiceAttachments,
+  checkAttachmentBudget,
+  isMailboxOwnedObjectKey,
+  normalizeAttachmentHandle,
+  outboundAttachmentObjectKey,
+  sortAttachmentHandles,
+  verifyOutboundAttachmentBytes,
+  writeOutboundAttachment,
+  type OutboundAttachmentHandle,
+} from "./outbound-attachments";
 import { renderReplyHtml, payloadHasHtml } from "./outbound-html";
 import { classifyDeliveryEvent, shouldApplyDeliveryEvent } from "./delivery";
+import { INBOUND_HTML_POLICY_VERSION, sanitizeInboundHtml } from "./html-sanitizer";
+import {
+  buildOutboundDeliveries,
+  type DeliveryMessageRow,
+  type DeliveryRecipientRow,
+  type ThreadDeliveriesResult,
+} from "./delivery-read";
 import {
   buildReplyPayload,
   canSubmitInitialMessage,
@@ -97,6 +115,8 @@ export {
   migrationsToApply,
 } from "./thread-schema";
 
+export type { ThreadDeliveriesResult } from "./delivery-read";
+
 const MAX_NORMALIZED_TEXT = 200_000;
 const MAX_NORMALIZED_HTML = 200_000;
 
@@ -114,8 +134,12 @@ export interface CanonicalMessage {
   occurredAt: number;
   /** Bounded attachment metadata; bytes live in R2. Never the raw object. */
   attachments: AttachmentView[];
-  /** NULL / 'untrusted_inbound' html is never rendered this phase. */
-  htmlKind: "untrusted_inbound" | "approved_outbound" | null;
+  /**
+   * Availability marker derived from the stored html_kind. Inbound messages
+   * expose `sanitized_inbound` because the body is only available through the
+   * on-demand HTML endpoint; raw `untrusted_inbound` is never rendered.
+   */
+  htmlKind: "approved_outbound" | "sanitized_inbound" | null;
 }
 
 /** Bounded attachment metadata returned to authorized clients. */
@@ -304,6 +328,24 @@ export class ThreadAgent extends Agent<Env> {
     return { contentRevision: state.content_revision };
   }
 
+  /**
+   * Uploads an outbound attachment for this thread's mailbox. The bytes are stored
+   * in R2 under a deterministic mailbox-scoped key and a typed handle (with
+   * checksum) is returned. The client submits handles with send/compose/prepare
+   * requests; the ThreadAgent verifies ownership and exact bytes at send time.
+   */
+  @callable()
+  async uploadAttachment(input: {
+    bytes: Uint8Array;
+    filename: string;
+    mimeType: string;
+  }): Promise<OutboundAttachmentHandle> {
+    this.ensureSchema();
+    const state = this.getThreadState();
+    if (!state) throw new Error("Thread not found");
+    return writeOutboundAttachment(this.env.MAIL_OBJECTS, state.mailbox_id, input);
+  }
+
   private canonicalMessageCount(): number {
     const row = this.ctx.storage.sql
       .exec("SELECT COUNT(*) AS c FROM messages")
@@ -342,6 +384,9 @@ export class ThreadAgent extends Agent<Env> {
     plainText: string;
     html: string | null;
     htmlKind: "untrusted_inbound" | "approved_outbound" | null;
+    sanitizedHtml?: string | null;
+    sanitizedPolicyVersion?: string | null;
+    sanitizedAt?: number | null;
     objectKey: string | null;
     dedupeKey: string;
     occurredAt: number;
@@ -352,8 +397,9 @@ export class ThreadAgent extends Agent<Env> {
       `INSERT INTO messages (
          id, thread_seq, direction, provider_message_id, rfc_message_id,
          in_reply_to, sender_identity, reply_to, subject, plain_text, html,
-         html_kind, object_key, dedupe_key, occurred_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         html_kind, sanitized_html, sanitized_html_policy_version, sanitized_at,
+         object_key, dedupe_key, occurred_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id,
       threadSeq,
       input.direction,
@@ -366,6 +412,9 @@ export class ThreadAgent extends Agent<Env> {
       input.plainText,
       input.html,
       input.htmlKind,
+      input.sanitizedHtml ?? null,
+      input.sanitizedPolicyVersion ?? null,
+      input.sanitizedAt ?? null,
       input.objectKey,
       input.dedupeKey,
       input.occurredAt,
@@ -969,32 +1018,55 @@ export class ThreadAgent extends Agent<Env> {
         const existing = this.ctx.storage.sql
           .exec("SELECT id FROM messages WHERE dedupe_key = ?", row.dedupeKey)
           .toArray()[0] as { id: string } | undefined;
-        if (existing) continue;
-        const seq = this.nextThreadSeq();
-        this.ctx.storage.sql.exec(
-          `INSERT INTO messages (
-             id, thread_seq, direction, provider_message_id, rfc_message_id,
-             in_reply_to, sender_identity, reply_to, subject, plain_text, html,
-             html_kind, object_key, dedupe_key, occurred_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?)`,
-          row.id,
-          seq,
-          row.direction,
-          row.providerMessageId,
-          // rfc_message_id is the message's own Message-ID (provider_message_id
-          // for inbound, provider message id for outbound); never in_reply_to.
-          row.providerMessageId,
-          row.inReplyTo,
-          row.fromAddress,
-          null,
-          row.subject,
-          row.textBody.slice(0, MAX_NORMALIZED_TEXT),
-          row.objectKey,
-          row.dedupeKey,
-          row.occurredAt.getTime() / 1000,
-        );
-        this.insertRecipients(row.id, [{ type: "to", normalizedAddress: row.toAddress, displayName: null }]);
-        inserted++;
+        const messageId = existing?.id ?? row.id;
+        if (!existing) {
+          const seq = this.nextThreadSeq();
+          this.ctx.storage.sql.exec(
+            `INSERT INTO messages (
+               id, thread_seq, direction, provider_message_id, rfc_message_id,
+               in_reply_to, sender_identity, reply_to, subject, plain_text, html,
+               html_kind, sanitized_html, sanitized_html_policy_version, sanitized_at,
+               object_key, dedupe_key, occurred_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, ?, ?, ?)`,
+            row.id,
+            seq,
+            row.direction,
+            row.providerMessageId,
+            // rfc_message_id is the message's own Message-ID (provider_message_id
+            // for inbound, provider message id for outbound); never in_reply_to.
+            row.providerMessageId,
+            row.inReplyTo,
+            row.fromAddress,
+            null,
+            row.subject,
+            row.textBody.slice(0, MAX_NORMALIZED_TEXT),
+            row.objectKey,
+            row.dedupeKey,
+            row.occurredAt.getTime() / 1000,
+          );
+          this.insertRecipients(row.id, [
+            { type: "to", normalizedAddress: normalizeMailboxAddress(row.toAddress), displayName: null },
+          ]);
+          inserted++;
+        }
+
+        // Legacy accepted outbound rows must carry an initial `accepted`
+        // per-recipient delivery row so the canonical read path never shows an
+        // invented `awaiting_events` state for a message the provider already
+        // accepted. Idempotent by (message_id, recipient_address): it repairs a
+        // partial prior backfill whose message already exists without ever
+        // duplicating or regressing the delivery row.
+        if (row.direction === "outbound") {
+          this.ctx.storage.sql.exec(
+            `INSERT INTO message_deliveries (id, message_id, recipient_address, state, state_rank, terminal, updated_at)
+             VALUES (?, ?, ?, 'accepted', 0, 0, ?)
+             ON CONFLICT(message_id, recipient_address) DO NOTHING`,
+            crypto.randomUUID(),
+            messageId,
+            normalizeMailboxAddress(row.toAddress),
+            Math.floor(row.occurredAt.getTime() / 1000),
+          );
+        }
       }
 
       // Reconcile counters to the ACTUAL canonical message count so a partial
@@ -1133,6 +1205,9 @@ export class ThreadAgent extends Agent<Env> {
         });
       }
 
+      const boundedHtml = input.html ? input.html.slice(0, MAX_NORMALIZED_HTML) : null;
+      const sanitized = boundedHtml ? sanitizeInboundHtml(boundedHtml) : null;
+
       const message = this.insertMessage({
         direction: "inbound",
         providerMessageId: input.providerMessageId,
@@ -1142,8 +1217,11 @@ export class ThreadAgent extends Agent<Env> {
         replyTo: input.replyTo,
         subject: input.subject,
         plainText: input.plainText.slice(0, MAX_NORMALIZED_TEXT),
-        html: input.html ? input.html.slice(0, MAX_NORMALIZED_HTML) : null,
-        htmlKind: input.html ? "untrusted_inbound" : null,
+        html: boundedHtml,
+        htmlKind: boundedHtml ? "untrusted_inbound" : null,
+        sanitizedHtml: sanitized?.sanitized,
+        sanitizedPolicyVersion: sanitized?.policyVersion,
+        sanitizedAt: sanitized?.sanitizedAt,
         objectKey: input.objectKey,
         dedupeKey: input.dedupeKey,
         occurredAt: input.occurredAt,
@@ -1384,6 +1462,9 @@ export class ThreadAgent extends Agent<Env> {
         plainText: input.text.slice(0, MAX_NORMALIZED_TEXT),
         html: null,
         htmlKind: null,
+        sanitizedHtml: null,
+        sanitizedPolicyVersion: null,
+        sanitizedAt: null,
         objectKey: null,
         dedupeKey: input.dedupeKey,
         occurredAt: input.occurredAt,
@@ -1598,6 +1679,145 @@ export class ThreadAgent extends Agent<Env> {
   }
 
   /**
+   * Normalizes client-supplied attachment handles, verifies they belong to this
+   * thread's mailbox, and enforces the conservative count/total budget. Returns
+   * a deterministically sorted list suitable for payload hashing. Rejects cross-
+   * mailbox object-key tampering before any R2 read.
+   */
+  private normalizeAndValidateAttachmentInput(
+    rawHandles: unknown,
+    mailboxId: string,
+    textBytes: number,
+    htmlBytes: number,
+  ): OutboundAttachmentHandle[] {
+    const handles: OutboundAttachmentHandle[] = [];
+    if (Array.isArray(rawHandles)) {
+      for (const raw of rawHandles) {
+        const normalized = normalizeAttachmentHandle(raw);
+        if (!normalized) throw new Error("Invalid attachment handle");
+        handles.push(normalized);
+      }
+    }
+    for (const handle of handles) {
+      if (!isMailboxOwnedObjectKey(handle.objectKey, mailboxId)) {
+        throw new Error("Attachment does not belong to this mailbox");
+      }
+    }
+    const sorted = sortAttachmentHandles(handles);
+    const budget = checkAttachmentBudget(sorted, textBytes, htmlBytes);
+    if (!budget.ok) throw new Error(budget.reason);
+    return sorted;
+  }
+
+  /**
+   * Reads the exact R2 bytes for every validated attachment handle and verifies
+   * each SHA-256 checksum. Any missing object or checksum mismatch is a hard
+   * failure: the approved payload promised exact bytes that we cannot deliver.
+   */
+  private async prepareOutboundAttachmentBytes(
+    handles: OutboundAttachmentHandle[],
+  ): Promise<Map<string, Uint8Array>> {
+    const bytesByObjectKey = new Map<string, Uint8Array>();
+    for (const handle of handles) {
+      const object = await this.env.MAIL_OBJECTS.get(handle.objectKey);
+      if (!object) throw new Error("Attachment not found");
+      const bytes = new Uint8Array(await object.arrayBuffer());
+      const verified = await verifyOutboundAttachmentBytes(handle, bytes);
+      if (!verified.ok) throw new Error(verified.reason);
+      bytesByObjectKey.set(handle.objectKey, bytes);
+    }
+    return bytesByObjectKey;
+  }
+
+  /**
+   * Builds the signed routing headers used by secure reply routing. Mirrors the
+   * headers injected by `Agent.sendEmail` so replies to attachment-bearing
+   * outbound messages route back to this ThreadAgent instance.
+   */
+  private async buildSignedReplyHeaders(): Promise<Record<string, string>> {
+    const signed = await signAgentHeaders(this.env.EMAIL_SECRET, "thread-agent", this.name);
+    return {
+      "X-Agent-Name": "thread-agent",
+      "X-Agent-ID": this.name,
+      "X-Agent-Sig": signed["X-Agent-Sig"],
+      "X-Agent-Sig-Ts": signed["X-Agent-Sig-Ts"],
+    };
+  }
+
+  /**
+   * Sends through the Email Service binding, choosing between the Agents SDK
+   * helper (text-only sends) and the binding builder (attachment-bearing sends).
+   * The Agents SDK `sendEmail` does not expose attachments, so any non-empty
+   * attachment list uses `env.EMAIL.send()` directly with the same signed reply
+   * routing headers.
+   */
+  private async sendApprovedPayload(
+    payload: SendIntentPayload,
+    mailbox: { email: string; name: string },
+    bytesByObjectKey: Map<string, Uint8Array>,
+  ): Promise<{ messageId: string }> {
+    const agentEmailOptions = {
+      binding: this.env.EMAIL,
+      to: payload.to,
+      from: { email: mailbox.email, name: mailbox.name },
+      replyTo: mailbox.email,
+      subject: payload.subject,
+      text: payload.text,
+      html: payload.html ?? undefined,
+      inReplyTo: payload.inReplyTo ?? undefined,
+      secret: this.env.EMAIL_SECRET,
+    } as const;
+
+    if (payload.attachments.length === 0) {
+      return this.sendEmail(agentEmailOptions);
+    }
+
+    const headers: Record<string, string> = await this.buildSignedReplyHeaders();
+    if (payload.inReplyTo) headers["In-Reply-To"] = payload.inReplyTo;
+    const result = await this.env.EMAIL.send({
+      to: payload.to,
+      from: { email: mailbox.email, name: mailbox.name },
+      replyTo: mailbox.email,
+      subject: payload.subject,
+      text: payload.text,
+      html: payload.html ?? undefined,
+      headers,
+      attachments: buildEmailServiceAttachments(payload.attachments, bytesByObjectKey),
+    });
+    return { messageId: result.messageId };
+  }
+
+  /**
+   * Inserts canonical outbound attachment metadata rows after Email Service has
+   * accepted the send. Reuses the generic `attachments` table; `extracted` is 1
+   * because the bytes are in R2 and the checksum has been verified.
+   */
+  private insertOutboundAttachmentMetadata(
+    messageId: string,
+    handles: OutboundAttachmentHandle[],
+  ): void {
+    for (const handle of handles) {
+      this.ctx.storage.sql.exec(
+        `INSERT INTO attachments (
+           id, message_id, filename, media_type, size, content_id, disposition,
+           object_key, checksum, extracted, extraction_error
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        crypto.randomUUID(),
+        messageId,
+        sanitizeAttachmentFilename(handle.filename),
+        handle.mimeType,
+        handle.size,
+        null,
+        handle.disposition,
+        handle.objectKey,
+        handle.checksum,
+        1,
+        null,
+      );
+    }
+  }
+
+  /**
    * Approves and submits a human-approved outbound reply intent. This is the
    * authoritative outbound path (replacing the legacy EmailAgent.sendReply
    * route). The exact immutable payload is hashed and snapshotted to a
@@ -1617,6 +1837,7 @@ export class ThreadAgent extends Agent<Env> {
     idempotencyKey: string;
     basedOnContentRevision: number;
     latestMessageId?: string | null;
+    attachments?: unknown;
     actor: { subject: string; email: string };
     initialMessage?: boolean;
   }): Promise<{
@@ -1642,14 +1863,6 @@ export class ThreadAgent extends Agent<Env> {
       throw this.sendIntentError("stale");
     }
     const subject = outboundSubject(normalizeSubject(state.subject), input.initialMessage === true);
-    const basePayload = buildReplyPayload({
-      from: { email: mailbox.email, name: mailbox.name },
-      to: state.participant_address,
-      replyTo: mailbox.email,
-      subject,
-      text: input.body,
-      inReplyTo: this.latestInReplyTo(),
-    });
 
     // Render the approved outbound HTML deterministically from the payload
     // BEFORE serialization so the exact HTML is part of the immutable payload
@@ -1660,7 +1873,26 @@ export class ThreadAgent extends Agent<Env> {
       text: input.body,
       fromName: mailbox.name,
     });
-    const payload: SendIntentPayload = { ...basePayload, html: renderedHtml };
+
+    const textBytes = new TextEncoder().encode(input.body).byteLength;
+    const htmlBytes = new TextEncoder().encode(renderedHtml).byteLength;
+    const attachments = this.normalizeAndValidateAttachmentInput(
+      input.attachments,
+      state.mailbox_id,
+      textBytes,
+      htmlBytes,
+    );
+
+    const payload: SendIntentPayload = buildReplyPayload({
+      from: { email: mailbox.email, name: mailbox.name },
+      to: state.participant_address,
+      replyTo: mailbox.email,
+      subject,
+      text: input.body,
+      inReplyTo: this.latestInReplyTo(),
+      html: renderedHtml,
+      attachments,
+    });
 
     // New-format serialization (includes html) and legacy text-only form. The
     // accepted-intent replay check intentionally precedes optimistic revision
@@ -1759,7 +1991,7 @@ export class ThreadAgent extends Agent<Env> {
              body, body_hash, payload_object_key, payload_hash, attachments_json,
              based_on_content_revision, latest_message_id, state, attempt_count,
              created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, 'approved', 0, unixepoch(), unixepoch())
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', 0, unixepoch(), unixepoch())
            ON CONFLICT(idempotency_key) DO NOTHING`,
           intentId,
           input.idempotencyKey,
@@ -1771,6 +2003,7 @@ export class ThreadAgent extends Agent<Env> {
           bodyHash,
           objectKey,
           payloadHash,
+          JSON.stringify(payload.attachments),
           revalidatedState.content_revision,
           input.latestMessageId ?? null,
         );
@@ -1793,20 +2026,17 @@ export class ThreadAgent extends Agent<Env> {
       this.enqueueSendIntentProjection(submittingIntent);
     }
 
+    // Read exact R2 bytes (with checksum verification) before the external send.
+    const bytesByObjectKey = await this.prepareOutboundAttachmentBytes(payload.attachments);
+
     // External send. Any exception after this begins is treated as uncertain.
     let sent: { messageId: string };
     try {
-      sent = await this.sendEmail({
-        binding: this.env.EMAIL,
-        to: payload.to,
-        from: { email: mailbox.email, name: mailbox.name },
-        replyTo: mailbox.email,
-        subject,
-        text: input.body,
-        html: legacyTextOnly ? undefined : payload.html ?? undefined,
-        inReplyTo: payload.inReplyTo ?? undefined,
-        secret: this.env.EMAIL_SECRET,
-      });
+      sent = await this.sendApprovedPayload(
+        legacyTextOnly ? { ...payload, html: null, attachments: [] } : payload,
+        mailbox,
+        bytesByObjectKey,
+      );
     } catch (error) {
       // Any exception after the external call began is `uncertain` by default:
       // the provider may already have accepted it, and duplicate-safe idempotency
@@ -1902,6 +2132,9 @@ export class ThreadAgent extends Agent<Env> {
           // only after Email Service accepts the send.
           html: legacyTextOnly ? null : payload.html,
           htmlKind: legacyTextOnly ? null : "approved_outbound",
+          sanitizedHtml: null,
+          sanitizedPolicyVersion: null,
+          sanitizedAt: null,
           objectKey: null,
           dedupeKey: `outbound:${idempotencyKey}`,
           occurredAt,
@@ -1918,6 +2151,9 @@ export class ThreadAgent extends Agent<Env> {
         this.insertRecipients(message.id, [
           { type: "to", normalizedAddress: revalidatedState.participant_address, displayName: revalidatedState.participant_name },
         ]);
+
+        // Commit outbound attachment metadata only after Email Service accepts.
+        this.insertOutboundAttachmentMetadata(message.id, payload.attachments);
 
         // Initial accepted delivery row per recipient (the thread participant).
         this.ctx.storage.sql.exec(
@@ -2062,6 +2298,7 @@ export class ThreadAgent extends Agent<Env> {
     body: string;
     basedOnContentRevision: number;
     latestMessageId?: string | null;
+    attachments?: unknown;
     actor: { subject: string; email: string };
   }): Promise<{
     intentId: string;
@@ -2072,6 +2309,7 @@ export class ThreadAgent extends Agent<Env> {
       to: string;
       subject: string;
       text: string;
+      attachments: OutboundAttachmentHandle[];
     };
   }> {
     this.ensureSchema();
@@ -2087,18 +2325,29 @@ export class ThreadAgent extends Agent<Env> {
     if (!mailbox) throw this.sendIntentError("disabled");
 
     const subject = normalizeSubject(state.subject) ? `Re: ${normalizeSubject(state.subject)}` : "Re:";
-    const basePayload = buildReplyPayload({
+    // Render the approved outbound HTML deterministically BEFORE serialization so
+    // the exact HTML is part of the immutable payload hash (idempotency contract).
+    const renderedHtml = await renderReplyHtml({ subject, text: input.body, fromName: mailbox.name });
+
+    const textBytes = new TextEncoder().encode(input.body).byteLength;
+    const htmlBytes = new TextEncoder().encode(renderedHtml).byteLength;
+    const attachments = this.normalizeAndValidateAttachmentInput(
+      input.attachments,
+      state.mailbox_id,
+      textBytes,
+      htmlBytes,
+    );
+
+    const payload: SendIntentPayload = buildReplyPayload({
       from: { email: mailbox.email, name: mailbox.name },
       to: state.participant_address,
       replyTo: mailbox.email,
       subject,
       text: input.body,
       inReplyTo: this.latestInReplyTo(),
+      html: renderedHtml,
+      attachments,
     });
-    // Render the approved outbound HTML deterministically BEFORE serialization so
-    // the exact HTML is part of the immutable payload hash (idempotency contract).
-    const renderedHtml = await renderReplyHtml({ subject, text: input.body, fromName: mailbox.name });
-    const payload: SendIntentPayload = { ...basePayload, html: renderedHtml };
 
     const serialized = serializePayload(payload);
     const payloadHash = await sha256(new TextEncoder().encode(serialized));
@@ -2124,7 +2373,7 @@ export class ThreadAgent extends Agent<Env> {
            body, body_hash, payload_object_key, payload_hash, attachments_json,
            based_on_content_revision, latest_message_id, state, attempt_count,
            created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, 'approved', 0, unixepoch(), unixepoch())`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', 0, unixepoch(), unixepoch())`,
         intentId,
         idempotencyKey,
         input.actor.subject,
@@ -2135,6 +2384,7 @@ export class ThreadAgent extends Agent<Env> {
         bodyHash,
         payloadObjectKey(state.mailbox_id, payloadHash),
         payloadHash,
+        JSON.stringify(payload.attachments),
         input.basedOnContentRevision,
         input.latestMessageId ?? null,
       );
@@ -2172,6 +2422,7 @@ export class ThreadAgent extends Agent<Env> {
         to: state.participant_address,
         subject,
         text: input.body,
+        attachments: payload.attachments,
       },
     };
   }
@@ -2296,20 +2547,17 @@ export class ThreadAgent extends Agent<Env> {
     const submittingIntent = this.getSendIntent(intent.idempotency_key);
     if (submittingIntent) this.enqueueSendIntentProjection(submittingIntent);
 
+    // Read exact R2 bytes (with checksum verification) before the external send.
+    const bytesByObjectKey = await this.prepareOutboundAttachmentBytes(payload.attachments);
+
     // External send. Any exception after this begins is treated as uncertain.
     let sent: { messageId: string };
     try {
-      sent = await this.sendEmail({
-        binding: this.env.EMAIL,
-        to: payload.to,
-        from: payload.from,
-        replyTo: payload.replyTo,
-        subject,
-        text: payload.text,
-        html: legacyTextOnly ? undefined : payload.html ?? undefined,
-        inReplyTo: payload.inReplyTo ?? undefined,
-        secret: this.env.EMAIL_SECRET,
-      });
+      sent = await this.sendApprovedPayload(
+        legacyTextOnly ? { ...payload, html: null, attachments: [] } : payload,
+        mailbox,
+        bytesByObjectKey,
+      );
     } catch (error) {
       console.error("Send approval confirmation uncertain", { threadId: this.name, intentId: intent.id, error });
       this.markSendIntentUncertain(intent.id, intent.idempotency_key, null, "uncertain");
@@ -2402,7 +2650,18 @@ export class ThreadAgent extends Agent<Env> {
     ) {
       throw new Error("Send intent payload snapshot malformed");
     }
-    return { payload: parsed as SendIntentPayload, serialized };
+    // Validate attachment handles so legacy/non-conforming snapshots fail cleanly
+    // instead of crashing deep in the send path.
+    const attachments: OutboundAttachmentHandle[] = [];
+    for (const raw of parsed.attachments) {
+      const handle = normalizeAttachmentHandle(raw);
+      if (!handle) {
+        throw new Error("Send intent payload snapshot malformed");
+      }
+      attachments.push(handle);
+    }
+    const payload = { ...parsed, attachments } as SendIntentPayload;
+    return { payload, serialized };
   }
 
   /**
@@ -2563,6 +2822,9 @@ export class ThreadAgent extends Agent<Env> {
           plainText: payload.text.slice(0, MAX_NORMALIZED_TEXT),
           html: outboundHtml,
           htmlKind,
+          sanitizedHtml: null,
+          sanitizedPolicyVersion: null,
+          sanitizedAt: null,
           objectKey: null,
           dedupeKey: `outbound:${intent.idempotency_key}`,
           occurredAt,
@@ -2576,6 +2838,7 @@ export class ThreadAgent extends Agent<Env> {
         this.insertRecipients(message.id, [
           { type: "to", normalizedAddress: payload.to, displayName: state.participant_name },
         ]);
+        this.insertOutboundAttachmentMetadata(message.id, payload.attachments);
         this.ctx.storage.sql.exec(
           `INSERT INTO message_deliveries (id, message_id, recipient_address, state, state_rank, terminal, updated_at) VALUES (?, ?, ?, 'accepted', 0, 0, ?)`,
           crypto.randomUUID(),
@@ -2656,6 +2919,7 @@ export class ThreadAgent extends Agent<Env> {
     body: string;
     inReplyTo: string | null;
     html: string | null;
+    attachments: OutboundAttachmentHandle[];
     actor: { subject: string; email: string };
     occurredAt: number;
   }): Promise<{ messageId: string }> {
@@ -2680,6 +2944,9 @@ export class ThreadAgent extends Agent<Env> {
           plainText: input.body.slice(0, MAX_NORMALIZED_TEXT),
           html: input.html,
           htmlKind: input.html ? "approved_outbound" : null,
+          sanitizedHtml: null,
+          sanitizedPolicyVersion: null,
+          sanitizedAt: null,
           objectKey: null,
           dedupeKey: `outbound:${input.intent.idempotency_key}`,
           occurredAt: input.occurredAt,
@@ -2694,6 +2961,7 @@ export class ThreadAgent extends Agent<Env> {
         this.insertRecipients(message.id, [
           { type: "to", normalizedAddress: input.to, displayName: state.participant_name },
         ]);
+        this.insertOutboundAttachmentMetadata(message.id, input.attachments);
         this.ctx.storage.sql.exec(
           `INSERT INTO message_deliveries (id, message_id, recipient_address, state, state_rank, terminal, updated_at) VALUES (?, ?, ?, 'accepted', 0, 0, ?)`,
           crypto.randomUUID(),
@@ -2783,26 +3051,18 @@ export class ThreadAgent extends Agent<Env> {
    */
   private async submitPersistedIntent(input: {
     intent: NonNullable<ReturnType<ThreadAgent["getSendIntent"]>>;
-    payload: { to: string; subject: string; text: string; inReplyTo: string | null; html: string | null };
+    payload: SendIntentPayload;
     mailbox: { email: string; name: string };
     actor: { subject: string; email: string };
   }): Promise<{ messageId: string; providerMessageId: string }> {
     const state = this.getThreadState();
     if (!state) throw new Error("Thread not found");
+
+    const bytesByObjectKey = await this.prepareOutboundAttachmentBytes(input.payload.attachments);
+
     let sent: { messageId: string };
     try {
-      sent = await this.sendEmail({
-        binding: this.env.EMAIL,
-        to: input.payload.to,
-        from: { email: input.mailbox.email, name: input.mailbox.name },
-        replyTo: input.mailbox.email,
-        subject: input.payload.subject,
-        text: input.payload.text,
-        // Reuse the SAME snapshot HTML on resubmit; never re-render.
-        html: input.payload.html ?? undefined,
-        inReplyTo: input.payload.inReplyTo ?? undefined,
-        secret: this.env.EMAIL_SECRET,
-      });
+      sent = await this.sendApprovedPayload(input.payload, input.mailbox, bytesByObjectKey);
     } catch (error) {
       console.error("Resubmit send intent uncertain", { threadId: this.name, intentId: input.intent.id, error });
       this.ctx.storage.transactionSync(() => {
@@ -2831,6 +3091,7 @@ export class ThreadAgent extends Agent<Env> {
       body: input.payload.text,
       inReplyTo: input.payload.inReplyTo,
       html: input.payload.html,
+      attachments: input.payload.attachments,
       actor: input.actor,
       occurredAt: Math.floor(Date.now() / 1000),
     });
@@ -3016,6 +3277,67 @@ export class ThreadAgent extends Agent<Env> {
   // ---- Read --------------------------------------------------------------------
 
   /**
+   * Bounded canonical read of outbound delivery status. Purely read-only: it
+   * never bumps a revision, writes an outbox row, or touches D1. Returns one
+   * page of outbound messages (default 100, max 200) with their complete
+   * recipient list joined to per-recipient delivery state and the latest
+   * provider event id/timestamp. A recipient without a `message_deliveries` row
+   * is represented only as `awaiting_events`, never an invented provider state;
+   * existing `accepted` rows remain `accepted`. Message-level `awaitingEvents`
+   * is true when a provider message id exists but no visible recipient has a
+   * provider event yet. BCC recipients are filtered unless `includeBcc` is set
+   * (the caller authorizes that; this Agent never assumes it).
+   */
+  @callable()
+  getDeliveries(input: { beforeSeq?: number; limit?: number; includeBcc?: boolean }): ThreadDeliveriesResult {
+    this.ensureSchema();
+    const state = this.getThreadState();
+    if (!state) throw new Error("Thread not found");
+
+    const limit = Math.min(Math.max(input.limit ?? 100, 1), 200);
+    const messages = this.ctx.storage.sql
+      .exec(
+        `SELECT id, thread_seq, provider_message_id, occurred_at
+         FROM messages
+         WHERE direction = 'outbound'
+           AND (? IS NULL OR thread_seq < ?)
+         ORDER BY thread_seq DESC
+         LIMIT ?`,
+        input.beforeSeq ?? null,
+        input.beforeSeq ?? null,
+        limit,
+      )
+      .toArray() as unknown as DeliveryMessageRow[];
+
+    const messageIds = messages.map((m) => m.id);
+    const recipients = messageIds.length
+      ? (this.ctx.storage.sql
+          .exec(
+            `SELECT r.message_id, r.recipient_type, r.normalized_address, r.display_name,
+                    d.state AS delivery_state, d.terminal, d.provider_event_id, d.event_timestamp
+             FROM message_recipients r
+             LEFT JOIN message_deliveries d
+               ON d.message_id = r.message_id AND d.recipient_address = r.normalized_address
+             WHERE r.message_id IN (${messageIds.map(() => "?").join(",")})
+               ${input.includeBcc ? "" : "AND r.recipient_type != 'bcc'"}
+             ORDER BY CASE r.recipient_type WHEN 'to' THEN 0 WHEN 'cc' THEN 1 ELSE 2 END, r.rowid ASC`,
+            ...messageIds,
+          )
+          .toArray() as unknown as DeliveryRecipientRow[])
+      : [];
+
+    return {
+      threadId: state.thread_id,
+      mailboxId: state.mailbox_id,
+      messages: buildOutboundDeliveries(
+        messages.slice().reverse(),
+        recipients,
+        input.includeBcc ?? false,
+      ),
+    };
+  }
+
+  /**
    * Returns thread state plus a bounded, ordered page of canonical messages.
    * Has no mark-read side effect. Includes content/state revisions so the
    * client can detect staleness.
@@ -3116,7 +3438,7 @@ export class ThreadAgent extends Agent<Env> {
           message.html_kind === "approved_outbound"
             ? ("approved_outbound" as const)
             : message.html_kind === "untrusted_inbound"
-              ? ("untrusted_inbound" as const)
+              ? ("sanitized_inbound" as const)
               : null,
       }));
 
@@ -3193,30 +3515,103 @@ export class ThreadAgent extends Agent<Env> {
   }
 
   /**
-   * Resolves the renderable HTML for a canonical message. Only `approved_outbound`
-   * HTML (the exact immutable payload derivation) is returned for rendering.
-   * `untrusted_inbound` HTML is NOT returned this phase (no tested sanitizer is
-   * wired), so a client can never render raw inbound HTML.
+   * Resolves the renderable HTML for a canonical message.
+   *
+   * - `approved_outbound`: the exact immutable React Email payload derivation;
+   *   returned as-is.
+   * - `untrusted_inbound`: raw inbound HTML is NEVER returned. A cached sanitized
+   *   version is returned when present; otherwise the raw HTML is sanitized with
+   *   the current policy, the cache columns are updated, and the sanitized HTML
+   *   is returned. Sanitization failures return null and are logged with safe
+   *   identifiers/categories only.
    */
   @callable()
-  getMessageHtml(input: { messageId: string }): {
+  async getMessageHtml(input: { messageId: string }): Promise<{
     html: string | null;
-    htmlKind: "approved_outbound" | "untrusted_inbound" | null;
-  } | null {
+    htmlKind: "approved_outbound" | "sanitized_inbound" | null;
+  } | null> {
     this.ensureSchema();
     const row = this.ctx.storage.sql
-      .exec("SELECT html, html_kind FROM messages WHERE id = ?", input.messageId)
-      .toArray()[0] as { html: string | null; html_kind: string | null } | undefined;
+      .exec(
+        `SELECT html, html_kind, sanitized_html, sanitized_html_policy_version, sanitized_at
+         FROM messages WHERE id = ?`,
+        input.messageId,
+      )
+      .toArray()[0] as
+      | {
+          html: string | null;
+          html_kind: string | null;
+          sanitized_html: string | null;
+          sanitized_html_policy_version: string | null;
+          sanitized_at: number | null;
+        }
+      | undefined;
     if (!row) return null;
-    const kind =
-      row.html_kind === "approved_outbound"
-        ? "approved_outbound"
-        : row.html_kind === "untrusted_inbound"
-          ? "untrusted_inbound"
-          : null;
-    // Never serve untrusted inbound HTML for rendering this phase.
-    const html = kind === "approved_outbound" ? row.html : null;
-    return { html, htmlKind: kind };
+
+    if (row.html_kind === "approved_outbound") {
+      return { html: row.html, htmlKind: "approved_outbound" };
+    }
+
+    // Rows created before V5 have raw inbound HTML but a NULL html_kind. Treat
+    // them as untrusted so pre-v5 data is still sanitized on first read.
+    const isUntrustedInbound =
+      row.html_kind === "untrusted_inbound" ||
+      (row.html_kind === null && row.html !== null);
+
+    if (!isUntrustedInbound) {
+      return { html: null, htmlKind: null };
+    }
+
+    // Use cached sanitized HTML when it matches the current policy.
+    if (
+      row.sanitized_html &&
+      row.sanitized_html_policy_version === INBOUND_HTML_POLICY_VERSION
+    ) {
+      return { html: row.sanitized_html, htmlKind: "sanitized_inbound" };
+    }
+
+    // No usable raw HTML: record an empty attempt and return null.
+    if (!row.html) {
+      this.ctx.storage.transactionSync(() => {
+        this.ctx.storage.sql.exec(
+          `UPDATE messages SET
+             sanitized_html = NULL,
+             sanitized_html_policy_version = ?,
+             sanitized_at = ?
+           WHERE id = ?`,
+          INBOUND_HTML_POLICY_VERSION,
+          Math.floor(Date.now() / 1000),
+          input.messageId,
+        );
+      });
+      return { html: null, htmlKind: null };
+    }
+
+    const result = sanitizeInboundHtml(row.html);
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec(
+        `UPDATE messages SET
+           sanitized_html = ?,
+           sanitized_html_policy_version = ?,
+           sanitized_at = ?
+         WHERE id = ?`,
+        result.sanitized,
+        result.policyVersion,
+        result.sanitizedAt,
+        input.messageId,
+      );
+    });
+
+    if (result.errorCategory) {
+      console.error("Lazy inbound HTML sanitization failed", {
+        messageId: input.messageId,
+        threadId: this.name,
+        errorCategory: result.errorCategory,
+      });
+      return { html: null, htmlKind: null };
+    }
+
+    return { html: result.sanitized, htmlKind: "sanitized_inbound" };
   }
 
   // ---- Mark read ------------------------------------------------------------------

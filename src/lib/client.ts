@@ -1,9 +1,12 @@
 import type {
+  AdminDeliveryReadinessResponse,
   AdminMailbox,
   AdminProductDomain,
   AdminProductDomainDetail,
+  AttachmentHandle,
   ComposeInput,
   ComposeResult,
+  DeliveryStatusResponse,
   DraftResponse,
   MailboxInput,
   MailboxSummary,
@@ -83,7 +86,7 @@ interface RequestOptions {
   method: "GET" | "POST" | "PUT" | "DELETE";
   path: string;
   query?: Record<string, string | number | boolean | null | undefined>;
-  body?: unknown;
+  body?: unknown | FormData;
 }
 
 /**
@@ -164,6 +167,15 @@ export class EmailHubClient {
     return this.request("GET", `/api/threads/${encodeURIComponent(threadId)}`);
   }
 
+  /**
+   * Reads per-recipient delivery status for a thread's outbound messages. The
+   * server decides whether BCC recipients are included from the caller's grant
+   * (Access users and `bcc:read` tokens); the client never requests it.
+   */
+  async getThreadDeliveries(threadId: string): Promise<DeliveryStatusResponse> {
+    return this.request("GET", `/api/threads/${encodeURIComponent(threadId)}/deliveries`);
+  }
+
   // ---- Commands ------------------------------------------------------------
 
   async markRead(threadId: string, read: boolean): Promise<{ stateRevision: number; contentRevision: number }> {
@@ -194,12 +206,36 @@ export class EmailHubClient {
   }
 
   /**
+   * Uploads an outbound attachment for a reply thread. Returns a typed handle
+   * to include in `sendReply` or `prepareReply` requests.
+   */
+  async uploadThreadAttachment(threadId: string, file: File): Promise<AttachmentHandle> {
+    const formData = new FormData();
+    formData.append("file", file);
+    return this.request("POST", `/api/threads/${encodeURIComponent(threadId)}/attachments`, {
+      body: formData,
+    });
+  }
+
+  /**
+   * Uploads an outbound attachment for a new compose message. Returns a typed
+   * handle to include in the `compose` request.
+   */
+  async uploadComposeAttachment(mailboxId: string, file: File): Promise<AttachmentHandle> {
+    const formData = new FormData();
+    formData.append("file", file);
+    return this.request("POST", `/api/compose/${encodeURIComponent(mailboxId)}/attachments`, {
+      body: formData,
+    });
+  }
+
+  /**
    * Two-phase approval, phase one: prepares a human-approved reply and returns an
    * approval (intent) id, an exact preview, and an expiry. Does not send.
    */
   async prepareReply(
     threadId: string,
-    input: Pick<ReplyInput, "body" | "basedOnContentRevision" | "latestMessageId">,
+    input: Pick<ReplyInput, "body" | "basedOnContentRevision" | "latestMessageId" | "attachments">,
   ): Promise<PrepareReplyResult> {
     return this.request("POST", `/api/threads/${encodeURIComponent(threadId)}/prepare`, {
       body: input,
@@ -233,6 +269,19 @@ export class EmailHubClient {
 
   async listAdminProductDomains(): Promise<AdminProductDomain[]> {
     return this.request("GET", "/api/admin/product-domains");
+  }
+
+  /**
+   * Read-only operator guidance for the per-sending-domain Email Sending
+   * event-subscription checklist. Never claims automation or verification and
+   * exposes only counts/timestamps, never recipients or event bodies. An
+   * optional `productDomainId` narrows the report to one Product/Domain (the
+   * server also enforces the caller's token boundary).
+   */
+  async getDeliveryReadiness(input?: { productDomainId?: string }): Promise<AdminDeliveryReadinessResponse> {
+    return this.request("GET", "/api/admin/delivery-readiness", {
+      query: { productDomainId: input?.productDomainId },
+    });
   }
 
   async getAdminProductDomain(id: string): Promise<AdminProductDomainDetail> {
@@ -298,10 +347,14 @@ export class EmailHubClient {
     }
     const headers: Record<string, string> = { Accept: "application/json" };
     if (this.token) headers.Authorization = `Bearer ${this.token}`;
-    let body: string | undefined;
+    let body: string | FormData | undefined;
     if (options.body !== undefined) {
-      headers["Content-Type"] = "application/json";
-      body = JSON.stringify(options.body);
+      if (options.body instanceof FormData) {
+        body = options.body;
+      } else {
+        headers["Content-Type"] = "application/json";
+        body = JSON.stringify(options.body);
+      }
     }
 
     let response: Response;

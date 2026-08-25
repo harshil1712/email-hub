@@ -7,8 +7,8 @@
  * Role boundary (critical):
  * - React Email renders ONLY outbound HTML derived from the immutable approved
  *   payload. It is NEVER used to parse, sanitize, or render inbound email.
- * - postal-mime remains the inbound parser. Received HTML stays untrusted and is
- *   not rendered in this phase.
+ * - postal-mime remains the inbound parser. Received HTML is sanitized
+ *   server-side before rendering; React Email remains outbound-only.
  *
  * Idempotency/immutability contract:
  * - The rendered HTML is a deterministic function of the approved payload and is

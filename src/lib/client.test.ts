@@ -171,4 +171,139 @@ describe("EmailHubClient", () => {
     expect(result.secret).toBe("eh_abc");
     expect(JSON.parse(String(captured?.body))).toMatchObject({ name: "ci" });
   });
+
+  it("reads thread deliveries without sending an includeBcc query", async () => {
+    let capturedUrl = "";
+    const client = new EmailHubClient({
+      baseUrl: "https://hub.example.com",
+      fetch: mockFetch((url) => {
+        capturedUrl = url;
+        return jsonResponse(200, {
+          threadId: "t1",
+          mailboxId: "mb-1",
+          messages: [
+            {
+              messageId: "m1",
+              threadSeq: 2,
+              providerMessageId: "p1",
+              occurredAt: "2026-01-01T00:00:00.000Z",
+              awaitingEvents: false,
+              recipients: [
+                {
+                  recipientType: "to",
+                  address: "casey@example.net",
+                  displayName: "Casey",
+                  state: "delivered",
+                  terminal: true,
+                  providerEventId: "evt-9",
+                  eventTimestamp: "2026-01-01T00:00:01.000Z",
+                },
+              ],
+            },
+          ],
+        });
+      }),
+    });
+    const result = await client.getThreadDeliveries("t1");
+    expect(capturedUrl).toBe("https://hub.example.com/api/threads/t1/deliveries");
+    expect(capturedUrl).not.toContain("includeBcc");
+    expect(result.messages[0].recipients[0].state).toBe("delivered");
+    expect(result.messages[0].awaitingEvents).toBe(false);
+  });
+
+  it("reads delivery readiness with the fixed guidance fields", async () => {
+    const client = new EmailHubClient({
+      baseUrl: "https://hub.example.com",
+      fetch: mockFetch(() =>
+        jsonResponse(200, {
+          queueName: "email-hub-email-events",
+          manualSetup: true,
+          requiredEventTypes: ["message.delivered", "message.deferred", "message.bounced", "message.failed", "message.rejected", "message.complained"],
+          domains: [
+            {
+              domain: "example.com",
+              status: "awaiting_events",
+              mailboxes: [{ id: "mb-1", address: "support@example.com", name: "Support" }],
+              outboundMessageCount: 3,
+              eventCount: 0,
+              lastEventAt: null,
+            },
+          ],
+        }),
+      ),
+    });
+    const result = await client.getDeliveryReadiness();
+    expect(result.queueName).toBe("email-hub-email-events");
+    expect(result.manualSetup).toBe(true);
+    expect(result.requiredEventTypes).toHaveLength(6);
+    expect(result.domains[0].status).toBe("awaiting_events");
+  });
+
+  it("sends an optional productDomainId filter on delivery readiness", async () => {
+    let capturedUrl = "";
+    const client = new EmailHubClient({
+      baseUrl: "https://hub.example.com",
+      fetch: mockFetch((url) => {
+        capturedUrl = url;
+        return jsonResponse(200, { queueName: "email-hub-email-events", manualSetup: true, requiredEventTypes: [], domains: [] });
+      }),
+    });
+    await client.getDeliveryReadiness({ productDomainId: "pd-a" });
+    expect(capturedUrl).toContain("/api/admin/delivery-readiness?");
+    expect(capturedUrl).toContain("productDomainId=pd-a");
+  });
+
+  it("uploads a thread attachment as FormData and returns a typed handle", async () => {
+    let capturedUrl = "";
+    let capturedInit: RequestInit | undefined;
+    const file = new File(["hello"], "notes.txt", { type: "text/plain" });
+    const client = new EmailHubClient({
+      baseUrl: "https://hub.example.com",
+      token: "eh_secret",
+      fetch: mockFetch((url, init) => {
+        capturedUrl = url;
+        capturedInit = init;
+        return jsonResponse(201, {
+          objectKey: "mailboxes/mb-1/outbound-attachments/abc/0",
+          filename: "notes.txt",
+          mimeType: "text/plain",
+          size: 5,
+          checksum: "a".repeat(64),
+          disposition: "attachment",
+        });
+      }),
+    });
+    const result = await client.uploadThreadAttachment("t1", file);
+    expect(capturedUrl).toBe("https://hub.example.com/api/threads/t1/attachments");
+    expect(capturedInit?.method).toBe("POST");
+    expect(capturedInit?.body instanceof FormData).toBe(true);
+    expect(result.filename).toBe("notes.txt");
+    expect(result.disposition).toBe("attachment");
+  });
+
+  it("uploads a compose attachment as FormData and returns a typed handle", async () => {
+    let capturedUrl = "";
+    let capturedInit: RequestInit | undefined;
+    const file = new File(["x"], "image.png", { type: "image/png" });
+    const client = new EmailHubClient({
+      baseUrl: "https://hub.example.com",
+      fetch: mockFetch((url, init) => {
+        capturedUrl = url;
+        capturedInit = init;
+        return jsonResponse(201, {
+          objectKey: "mailboxes/mb-2/outbound-attachments/def/0",
+          filename: "image.png",
+          mimeType: "image/png",
+          size: 1,
+          checksum: "b".repeat(64),
+          disposition: "attachment",
+        });
+      }),
+    });
+    const result = await client.uploadComposeAttachment("mb-2", file);
+    expect(capturedUrl).toBe("https://hub.example.com/api/compose/mb-2/attachments");
+    expect(capturedInit?.method).toBe("POST");
+    expect(capturedInit?.body instanceof FormData).toBe(true);
+    expect(result.mimeType).toBe("image/png");
+  });
 });

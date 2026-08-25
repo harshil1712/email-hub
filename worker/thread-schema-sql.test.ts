@@ -1,7 +1,13 @@
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 
+import { INBOUND_HTML_POLICY_VERSION, sanitizeInboundHtml } from "./html-sanitizer";
 import { THREAD_SCHEMA_MIGRATIONS } from "./thread-schema";
+import {
+  buildOutboundDeliveries,
+  type DeliveryMessageRow,
+  type DeliveryRecipientRow,
+} from "./delivery-read";
 
 /**
  * Applies the real V1+V2 thread-schema DDL to an in-memory SQLite database so
@@ -259,5 +265,248 @@ describe("ThreadAgent SQL binding and ordering (runtime)", () => {
     };
     expect(fixed.message_count).toBe(2);
     expect(fixed.content_revision).toBe(2);
+  });
+
+  it("getDeliveries join maps recipient rows to delivery state and BCC-filter in SQL", () => {
+    const db = makeDb();
+    // Two outbound messages with recipients and mixed delivery rows.
+    db.prepare(
+      `INSERT INTO messages (id, thread_seq, direction, provider_message_id, subject, plain_text, dedupe_key, occurred_at)
+       VALUES (?, ?, 'outbound', ?, 'S', '', ?, ?)`,
+    ).run("m1", 1, "<p1@x>", "d:m1", 1_700_000_000);
+    db.prepare(
+      `INSERT INTO messages (id, thread_seq, direction, provider_message_id, subject, plain_text, dedupe_key, occurred_at)
+       VALUES (?, ?, 'outbound', ?, 'S', '', ?, ?)`,
+    ).run("m2", 2, "<p2@x>", "d:m2", 1_700_000_100);
+    const insertRecipient = db.prepare(
+      `INSERT INTO message_recipients (id, message_id, recipient_type, normalized_address, display_name)
+       VALUES (?, ?, ?, ?, ?)`,
+    );
+    insertRecipient.run("r1", "m1", "to", "casey@example.net", "Casey");
+    insertRecipient.run("r2", "m1", "bcc", "hidden@example.net", null);
+    insertRecipient.run("r3", "m2", "to", "maya@example.net", "Maya");
+    db.prepare(
+      `INSERT INTO message_deliveries (id, message_id, recipient_address, state, state_rank, terminal, provider_event_id, event_timestamp, updated_at)
+       VALUES (?, ?, ?, 'delivered', 2, 1, ?, ?, unixepoch())`,
+    ).run("d1", "m1", "casey@example.net", "evt-1", 1_700_000_050);
+    // m2 has NO delivery row -> awaiting_events.
+    db.prepare(
+      `INSERT INTO message_deliveries (id, message_id, recipient_address, state, state_rank, terminal, updated_at)
+       VALUES (?, ?, ?, 'accepted', 0, 0, unixepoch())`,
+    ).run("d2", "m2", "maya@example.net");
+
+    // Mirror getDeliveries: page outbound messages DESC then reverse.
+    const messages = db.prepare(
+      `SELECT id, thread_seq, provider_message_id, occurred_at
+       FROM messages WHERE direction = 'outbound' AND (? IS NULL OR thread_seq < ?)
+       ORDER BY thread_seq DESC LIMIT ?`,
+    ).all(null, null, 100) as unknown as DeliveryMessageRow[];
+    const messageIds = messages.map((m) => m.id);
+    const includeBcc = false;
+    const recipients = db.prepare(
+      `SELECT r.message_id, r.recipient_type, r.normalized_address, r.display_name,
+              d.state AS delivery_state, d.terminal, d.provider_event_id, d.event_timestamp
+       FROM message_recipients r
+       LEFT JOIN message_deliveries d
+         ON d.message_id = r.message_id AND d.recipient_address = r.normalized_address
+       WHERE r.message_id IN (${messageIds.map(() => "?").join(",")})
+         ${includeBcc ? "" : "AND r.recipient_type != 'bcc'"}
+       ORDER BY CASE r.recipient_type WHEN 'to' THEN 0 WHEN 'cc' THEN 1 ELSE 2 END, r.rowid ASC`,
+    ).all(messageIds[0], messageIds[1]) as unknown as DeliveryRecipientRow[];
+
+    const result = buildOutboundDeliveries(messages.slice().reverse(), recipients, includeBcc);
+    expect(result.map((m) => m.messageId)).toEqual(["m1", "m2"]);
+    const m1 = result[0];
+    // BCC row filtered by SQL.
+    expect(m1.recipients.map((r) => r.address)).toEqual(["casey@example.net"]);
+    expect(m1.recipients[0]).toEqual({
+      recipientType: "to",
+      address: "casey@example.net",
+      displayName: "Casey",
+      state: "delivered",
+      terminal: true,
+      providerEventId: "evt-1",
+      eventTimestamp: 1_700_000_050,
+    });
+    expect(m1.awaitingEvents).toBe(false);
+
+    const m2 = result[1];
+    expect(m2.recipients[0].state).toBe("accepted");
+    expect(m2.recipients[0].terminal).toBe(false);
+    // accepted row has no provider event -> still awaiting lifecycle events.
+    expect(m2.awaitingEvents).toBe(true);
+  });
+
+  it("legacy backfill ensures an accepted delivery row per outbound recipient, idempotently", () => {
+    const db = makeDb();
+    // Mirror backfillThread's message insert for a legacy outbound `sent` row.
+    const insertMessage = db.prepare(
+      `INSERT INTO messages (
+         id, thread_seq, direction, provider_message_id, rfc_message_id,
+         in_reply_to, sender_identity, reply_to, subject, plain_text, html,
+         html_kind, object_key, dedupe_key, occurred_at
+       ) VALUES (?, ?, 'outbound', ?, ?, ?, ?, NULL, ?, ?, NULL, NULL, ?, ?, ?)`,
+    );
+    insertMessage.run(
+      "m1", 1, "<p1@x>", "<p1@x>", null, "support@example.com", "Subject", "Body", "obj", "d:m1", 1_700_000_000,
+    );
+    const insertRecipient = db.prepare(
+      `INSERT INTO message_recipients (id, message_id, recipient_type, normalized_address, display_name)
+       VALUES (?, ?, 'to', ?, NULL)`,
+    );
+    // Mirror the new backfill: the To recipient is stored in normalized form.
+    insertRecipient.run("r1", "m1", "casey@example.net");
+
+    // Mirror the new backfill delivery-row ensure step (normalized recipient).
+    const ensureDelivery = db.prepare(
+      `INSERT INTO message_deliveries (id, message_id, recipient_address, state, state_rank, terminal, updated_at)
+       VALUES (?, ?, ?, 'accepted', 0, 0, ?)
+       ON CONFLICT(message_id, recipient_address) DO NOTHING`,
+    );
+    ensureDelivery.run("d1", "m1", "casey@example.net", 1_700_000_000);
+
+    // A message_deliveries row exists for the normalized To recipient.
+    const delivery = db.prepare(
+      "SELECT recipient_address, state, state_rank, terminal FROM message_deliveries WHERE message_id = ?",
+    ).get("m1") as { recipient_address: string; state: string; state_rank: number; terminal: number };
+    expect(delivery).toEqual({
+      recipient_address: "casey@example.net",
+      state: "accepted",
+      state_rank: 0,
+      terminal: 0,
+    });
+
+    // Idempotent repair: running the ensure step again for the SAME message
+    // (a partial prior backfill) must not duplicate or regress the row.
+    ensureDelivery.run("d2", "m1", "casey@example.net", 1_700_000_001);
+    const count = (db.prepare("SELECT COUNT(*) AS c FROM message_deliveries WHERE message_id = ?").get("m1") as { c: number }).c;
+    expect(count).toBe(1);
+
+    // The canonical read join then surfaces `accepted`, not awaiting_events.
+    const page = db.prepare(
+      "SELECT id, thread_seq, provider_message_id, occurred_at FROM messages WHERE direction = 'outbound' ORDER BY thread_seq DESC LIMIT ?",
+    ).all(100) as unknown as DeliveryMessageRow[];
+    const joined = db.prepare(
+      `SELECT r.message_id, r.recipient_type, r.normalized_address, r.display_name,
+              d.state AS delivery_state, d.terminal, d.provider_event_id, d.event_timestamp
+       FROM message_recipients r
+       LEFT JOIN message_deliveries d
+         ON d.message_id = r.message_id AND d.recipient_address = r.normalized_address
+       WHERE r.message_id = ?`,
+    ).all("m1") as unknown as DeliveryRecipientRow[];
+    const view = buildOutboundDeliveries(page, joined, true)[0];
+    expect(view.recipients[0].address).toBe("casey@example.net");
+    expect(view.recipients[0].state).toBe("accepted");
+    expect(view.awaitingEvents).toBe(true);
+  });
+
+  it("applies the V6 migration leaving sanitized HTML cache columns present", () => {
+    const db = makeDb();
+    const cols = (db.prepare("PRAGMA table_info(messages)").all() as { name: string }[]).map((c) => c.name);
+    expect(cols).toContain("sanitized_html");
+    expect(cols).toContain("sanitized_html_policy_version");
+    expect(cols).toContain("sanitized_at");
+  });
+
+  it("backfills html_kind for pre-v5 inbound rows as part of the V6 migration", () => {
+    const db = new DatabaseSync(":memory:");
+    db.exec("PRAGMA foreign_keys = ON;");
+    // Apply migrations through V5 only, simulating a database that existed
+    // before the V6 sanitized-HTML work.
+    for (const migration of THREAD_SCHEMA_MIGRATIONS) {
+      if (migration.version >= 6) break;
+      for (const statement of migration.statements) {
+        db.exec(statement);
+      }
+    }
+    // Insert a message as if it were created before V5: raw HTML present,
+    // but the V5-added html_kind column is still NULL.
+    db.prepare(
+      `INSERT INTO messages (
+         id, thread_seq, direction, provider_message_id, rfc_message_id,
+         in_reply_to, sender_identity, reply_to, subject, plain_text, html,
+         html_kind, object_key, dedupe_key, occurred_at
+       ) VALUES (?, ?, 'inbound', ?, ?, NULL, ?, NULL, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      "m1",
+      1,
+      "<msg@x>",
+      "<msg@x>",
+      "casey@example.net",
+      "Subject",
+      "plain",
+      "<p>Hello</p>",
+      null,
+      "obj",
+      "d:m1",
+      1_700_000_000,
+    );
+    // Apply the V6 migration, which must backfill NULL html_kind rows that
+    // contain raw inbound HTML so the lazy-read path will sanitize them.
+    for (const statement of THREAD_SCHEMA_MIGRATIONS[5].statements) {
+      db.exec(statement);
+    }
+    const row = db
+      .prepare("SELECT html_kind FROM messages WHERE id = ?")
+      .get("m1") as { html_kind: string | null };
+    expect(row.html_kind).toBe("untrusted_inbound");
+  });
+
+  it("lazily sanitizes a pre-v6 untrusted inbound row and caches the result", () => {
+    const db = makeDb();
+    db.prepare(
+      `INSERT INTO messages (
+         id, thread_seq, direction, provider_message_id, rfc_message_id,
+         in_reply_to, sender_identity, reply_to, subject, plain_text, html,
+         html_kind, object_key, dedupe_key, occurred_at
+       ) VALUES (?, ?, 'inbound', ?, ?, NULL, ?, NULL, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      "m1",
+      1,
+      "<msg@x>",
+      "<msg@x>",
+      "casey@example.net",
+      "Subject",
+      "plain",
+      "<p>Hello <script>alert(1)</script></p>",
+      "untrusted_inbound",
+      "obj",
+      "d:m1",
+      1_700_000_000,
+    );
+
+    // Mirror getMessageHtml's lazy sanitization read path.
+    const row = db
+      .prepare(
+        `SELECT html, html_kind, sanitized_html, sanitized_html_policy_version, sanitized_at
+         FROM messages WHERE id = ?`,
+      )
+      .get("m1") as {
+      html: string;
+      html_kind: string;
+      sanitized_html: string | null;
+      sanitized_html_policy_version: string | null;
+      sanitized_at: number | null;
+    };
+    expect(row.html_kind).toBe("untrusted_inbound");
+    expect(row.sanitized_html).toBeNull();
+
+    const result = sanitizeInboundHtml(row.html);
+    db.prepare(
+      `UPDATE messages SET
+         sanitized_html = ?,
+         sanitized_html_policy_version = ?,
+         sanitized_at = ?
+       WHERE id = ?`,
+    ).run(result.sanitized, result.policyVersion, result.sanitizedAt, "m1");
+
+    const cached = db
+      .prepare(
+        `SELECT sanitized_html, sanitized_html_policy_version FROM messages WHERE id = ?`,
+      )
+      .get("m1") as { sanitized_html: string; sanitized_html_policy_version: string };
+    expect(cached.sanitized_html).toContain("<p>Hello </p>");
+    expect(cached.sanitized_html).not.toContain("<script>");
+    expect(cached.sanitized_html_policy_version).toBe(INBOUND_HTML_POLICY_VERSION);
   });
 });

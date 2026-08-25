@@ -9,6 +9,8 @@
  * Service accepts the send.
  */
 
+import type { OutboundAttachmentHandle } from "./outbound-attachments";
+
 export type SendIntentState =
   | "approved"
   | "submitting"
@@ -96,13 +98,12 @@ export interface SendIntentPayload {
    * text-only after verifying its raw hash); it is never re-rendered in place.
    */
   html: string | null;
-  attachments: {
-    filename: string | null;
-    mimeType: string;
-    size: number | null;
-    contentId: string | null;
-    disposition: string | null;
-  }[];
+  /**
+   * Exact approved outbound attachment handles. Sorted deterministically before
+   * serialization so the payload hash is stable regardless of client ordering.
+   * Empty for text-only sends and legacy snapshots.
+   */
+  attachments: OutboundAttachmentHandle[];
 }
 
 /**
@@ -119,6 +120,7 @@ export function buildReplyPayload(input: {
   text: string;
   inReplyTo: string | null;
   html?: string | null;
+  attachments?: OutboundAttachmentHandle[];
 }): SendIntentPayload {
   return {
     from: { email: input.from.email, name: input.from.name },
@@ -128,7 +130,7 @@ export function buildReplyPayload(input: {
     text: input.text,
     inReplyTo: input.inReplyTo,
     html: input.html ?? null,
-    attachments: [],
+    attachments: input.attachments ?? [],
   };
 }
 

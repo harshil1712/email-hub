@@ -1,4 +1,4 @@
-import { and, eq, ne, sql } from "drizzle-orm";
+import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/d1";
 import { Hono } from "hono";
 import { z } from "zod";
@@ -17,6 +17,13 @@ import {
 } from "./admin-boundary";
 import type { AuthContext } from "./token-auth";
 import {
+  DELIVERY_EVENT_SUFFIXES,
+  type AdminDeliveryReadinessResponse,
+  type DeliveryReadinessDomain,
+  type DeliveryReadinessStatus,
+} from "../src/lib/api";
+import {
+  deliveryEventReceipts,
   inboundObjects,
   mailboxes,
   messageRoutes,
@@ -131,6 +138,38 @@ export class AdminConflict extends Error {
     super(message);
     this.name = "AdminConflict";
   }
+}
+
+/**
+ * Extracts the sending domain from a normalized mailbox address. Mailbox
+ * addresses are validated on create, so the `@` is always present; an
+ * unexpected shape degrades to the empty string (never a crash).
+ */
+export function mailboxAddressDomain(address: string): string {
+  const at = address.lastIndexOf("@");
+  return at === -1 ? "" : address.slice(at + 1).toLowerCase();
+}
+
+/**
+ * Pure delivery-readiness status derivation for one sending domain. The app
+ * cannot confirm queue-subscription state, only observable outcomes: no
+ * outbound yet, outbound with zero received events (awaiting the manual
+ * per-domain subscription), or events received.
+ */
+export function deriveDeliveryReadinessStatus(input: {
+  outboundMessageCount: number;
+  eventCount: number;
+}): DeliveryReadinessStatus {
+  if (input.outboundMessageCount === 0) return "no_outbound";
+  if (input.eventCount === 0) return "awaiting_events";
+  return "events_received";
+}
+
+/** Splits an array into bounded chunks so aggregate queries stay under bind limits. */
+function chunk<T>(items: readonly T[], size = 100): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
+  return out;
 }
 
 /**
@@ -547,6 +586,111 @@ export function createAdminRouter() {
     });
     await db.delete(mailboxes).where(eq(mailboxes.id, id));
     return context.json({ id });
+  });
+
+  /**
+   * Read-only operator guidance for the per-sending-domain Email Sending
+   * event-subscription checklist. It infers enabled sending domains from active
+   * mailboxes whose owning Product/Domain is active with sending onboarded,
+   * grouped by mailbox ADDRESS domain (not Product/Domain name). For each
+   * domain it returns bounded mailbox info, the outbound-message count
+   * (`outboundMessageCount`, one per accepted send/outbound route), the
+   * received event-receipt count/latest receipt (`eventCount`/`lastEventAt`),
+   * and a status: `no_outbound` | `awaiting_events` | `events_received`.
+   *
+   * An optional `productDomainId` query narrows the enabled mailboxes to that
+   * exact Product/Domain in addition to the caller's token boundary, so a
+   * selected Product/Domain is never mixed with another that shares the same
+   * address domain. An unknown or out-of-boundary domain returns an empty
+   * `domains` array rather than leaking other Product/Domains.
+   *
+   * It is guidance only: `manualSetup` is always true, the queue name and the
+   * six event suffixes are exactly what ROADMAP/PRODUCT_PLAN require, and it
+   * never claims verification/automation. Recipients and event bodies are never
+   * exposed — only counts and timestamps. Token boundaries are preserved with
+   * the same admin boundary helpers as the rest of the router.
+   */
+  admin.get("/delivery-readiness", async (context) => {
+    const db = drizzle(context.env.DB);
+    const auth = context.get("auth");
+    const boundary = adminMailboxConditions(auth);
+    const productDomainId = context.req.query("productDomainId");
+    const enabledMailboxes = await db
+      .select({
+        id: mailboxes.id,
+        address: mailboxes.address,
+        name: mailboxes.name,
+        active: mailboxes.active,
+        productDomainId: mailboxes.productDomainId,
+      })
+      .from(mailboxes)
+      .innerJoin(productDomains, eq(productDomains.id, mailboxes.productDomainId))
+      .where(
+        and(
+          eq(mailboxes.active, true),
+          eq(productDomains.active, true),
+          eq(productDomains.sendingOnboarded, true),
+          ...boundary,
+          ...(productDomainId ? [eq(mailboxes.productDomainId, productDomainId)] : []),
+        ),
+      )
+      .orderBy(mailboxes.address)
+      .limit(500);
+
+    const byDomain = new Map<string, DeliveryReadinessDomain>();
+    for (const mailbox of enabledMailboxes) {
+      const domain = mailboxAddressDomain(mailbox.address);
+      const entry = byDomain.get(domain) ?? {
+        domain,
+        status: "no_outbound" as DeliveryReadinessStatus,
+        mailboxes: [],
+        outboundMessageCount: 0,
+        eventCount: 0,
+        lastEventAt: null as string | null,
+      };
+      entry.mailboxes.push({ id: mailbox.id, address: mailbox.address, name: mailbox.name });
+      byDomain.set(domain, entry);
+    }
+
+    for (const entry of byDomain.values()) {
+      const mailboxIds = entry.mailboxes.map((mailbox) => mailbox.id);
+      let outboundMessageCount = 0;
+      for (const ids of chunk(mailboxIds)) {
+        const [row] = await db
+          .select({ count: sql<number>`count(*)` })
+          .from(outboundRoutes)
+          .where(inArray(outboundRoutes.mailboxId, ids));
+        outboundMessageCount += row?.count ?? 0;
+      }
+      let eventCount = 0;
+      let lastEventEpoch: number | null = null;
+      for (const ids of chunk(mailboxIds)) {
+        const [row] = await db
+          .select({
+            count: sql<number>`count(*)`,
+            latest: sql<number | null>`max(coalesce(${deliveryEventReceipts.eventTimestamp}, ${deliveryEventReceipts.updatedAt}))`,
+          })
+          .from(deliveryEventReceipts)
+          .where(inArray(deliveryEventReceipts.mailboxId, ids));
+        eventCount += row?.count ?? 0;
+        const latest = row?.latest ?? null;
+        if (latest !== null && (lastEventEpoch === null || latest > lastEventEpoch)) {
+          lastEventEpoch = latest;
+        }
+      }
+      entry.outboundMessageCount = outboundMessageCount;
+      entry.eventCount = eventCount;
+      entry.lastEventAt = lastEventEpoch === null ? null : new Date(lastEventEpoch * 1000).toISOString();
+      entry.status = deriveDeliveryReadinessStatus({ outboundMessageCount, eventCount });
+    }
+
+    const domains = Array.from(byDomain.values()).sort((a, b) => a.domain.localeCompare(b.domain));
+    return context.json({
+      queueName: "email-hub-email-events",
+      manualSetup: true,
+      requiredEventTypes: DELIVERY_EVENT_SUFFIXES,
+      domains,
+    } satisfies AdminDeliveryReadinessResponse);
   });
 
   return admin;

@@ -32,6 +32,7 @@ const tokenGrant = (scopes: ApiScope[]) => ({ kind: "token" as const, scopes });
 describe("isKnownScope / parseScopes / serializeScopes", () => {
   it("accepts every declared scope and rejects unknown strings", () => {
     for (const scope of API_SCOPES) expect(isKnownScope(scope)).toBe(true);
+    expect(isKnownScope("bcc:read")).toBe(true);
     expect(isKnownScope("superpowers")).toBe(false);
   });
 
@@ -40,6 +41,7 @@ describe("isKnownScope / parseScopes / serializeScopes", () => {
       "threads:read",
       "tokens:manage",
     ]);
+    expect(parseScopes('["threads:read","bcc:read"]')).toEqual(["threads:read", "bcc:read"]);
     expect(parseScopes('["threads:read","not-a-scope"]')).toEqual(["threads:read"]);
     expect(parseScopes("not json")).toEqual([]);
     expect(parseScopes('"scalar"')).toEqual([]);
@@ -60,6 +62,12 @@ describe("grantHasScope", () => {
   it("tokens hold only their granted scopes", () => {
     expect(grantHasScope(tokenGrant(["threads:read"]), "threads:read")).toBe(true);
     expect(grantHasScope(tokenGrant(["threads:read"]), "send:approve")).toBe(false);
+  });
+
+  it("bcc:read is granted to access identities and only to tokens with the explicit scope", () => {
+    expect(grantHasScope(accessGrant, "bcc:read")).toBe(true);
+    expect(grantHasScope(tokenGrant(["threads:read"]), "bcc:read")).toBe(false);
+    expect(grantHasScope(tokenGrant(["threads:read", "bcc:read"]), "bcc:read")).toBe(true);
   });
 });
 
@@ -218,6 +226,7 @@ describe("routeScope", () => {
   it("maps read routes to threads:read", () => {
     expect(routeScope("GET", "/api/threads")).toBe("threads:read");
     expect(routeScope("GET", "/api/threads/:threadId")).toBe("threads:read");
+    expect(routeScope("GET", "/api/threads/:threadId/deliveries")).toBe("threads:read");
     expect(routeScope("GET", "/api/threads/:threadId/attachments/:attachmentId")).toBe("threads:read");
     expect(routeScope("GET", "/api/threads/:threadId/messages/:messageId/html")).toBe("threads:read");
   });
@@ -227,6 +236,8 @@ describe("routeScope", () => {
     expect(routeScope("POST", "/api/threads/:threadId/draft")).toBe("draft:create");
     expect(routeScope("POST", "/api/threads/:threadId/send")).toBe("send:approve");
     expect(routeScope("POST", "/api/compose")).toBe("send:approve");
+    expect(routeScope("POST", "/api/threads/:threadId/attachments")).toBe("send:approve");
+    expect(routeScope("POST", "/api/compose/:mailboxId/attachments")).toBe("send:approve");
     expect(routeScope("GET", "/api/threads/:threadId/send-intents")).toBe("send:approve");
     expect(routeScope("POST", "/api/threads/:threadId/send-intents/:intentId/resolve")).toBe("send:approve");
   });
@@ -234,6 +245,7 @@ describe("routeScope", () => {
   it("maps admin and token sub-paths to config:manage / tokens:manage", () => {
     expect(routeScope("POST", "/api/admin/product-domains")).toBe("config:manage");
     expect(routeScope("DELETE", "/api/admin/mailboxes/:id")).toBe("config:manage");
+    expect(routeScope("GET", "/api/admin/delivery-readiness")).toBe("config:manage");
     expect(routeScope("GET", "/api/tokens")).toBe("tokens:manage");
     expect(routeScope("POST", "/api/tokens")).toBe("tokens:manage");
     expect(routeScope("DELETE", "/api/tokens/:id")).toBe("tokens:manage");
@@ -256,8 +268,11 @@ describe("routeScope", () => {
       ["GET", "/api/search"],
       ["POST", "/api/compose"],
       ["GET", "/api/threads/:threadId"],
+      ["GET", "/api/threads/:threadId/deliveries"],
       ["GET", "/api/threads/:threadId/attachments/:attachmentId"],
       ["GET", "/api/threads/:threadId/attachments/:attachmentId/preview"],
+      ["POST", "/api/threads/:threadId/attachments"],
+      ["POST", "/api/compose/:mailboxId/attachments"],
       ["GET", "/api/threads/:threadId/messages/:messageId/html"],
       ["POST", "/api/threads/:threadId/read"],
       ["POST", "/api/threads/:threadId/draft"],
@@ -275,6 +290,7 @@ describe("routeScope", () => {
       ["POST", "/api/admin/mailboxes"],
       ["PUT", "/api/admin/mailboxes/:id"],
       ["DELETE", "/api/admin/mailboxes/:id"],
+      ["GET", "/api/admin/delivery-readiness"],
       ["GET", "/api/tokens"],
       ["POST", "/api/tokens"],
       ["DELETE", "/api/tokens/:id"],
