@@ -1,0 +1,41 @@
+package-lock.json
+  s_3a56006cbd9c2d::t_c4daac966eddb9 17,26,44-46,3712-3751,5035-5040,5472-5483,6040-6048,6158-6166,6847-6852,7271-7389
+package.json
+  s_7ef6b205bd388e::t_0ebaf74c5d5ee9 52,64
+src/lib/client.ts
+  s_0efdb358b3603a::t_cd858c27840aa5 2,6,9,89,170-178,208-231,238,274-286,350,352-357
+worker/token-scopes.ts
+  s_0efdb358b3603a::t_a52151fc0c4ae3 210,213-214,232
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.10",
+  "base_commit_sha": "dc6e40e52c3fa558ff6d202d7815ba14dcb6b6c5",
+  "prompts": {},
+  "sessions": {
+    "s_0efdb358b3603a": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_fc5c497eaffeM0LNlutW1KpflL",
+        "model": "@cf/moonshotai/kimi-k2.7-code"
+      },
+      "human_author": "Harshil Agrawal <harshil@cloudflare.com>"
+    },
+    "s_3a56006cbd9c2d": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_fc5916099ffe7fARWyzbZeWcv6",
+        "model": "@cf/moonshotai/kimi-k2.7-code"
+      },
+      "human_author": "Harshil Agrawal <harshil@cloudflare.com>"
+    },
+    "s_7ef6b205bd388e": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_fc5a282d8ffe2l2VA8NzcSPZcQ",
+        "model": "@cf/moonshotai/kimi-k2.7-code"
+      },
+      "human_author": "Harshil Agrawal <harshil@cloudflare.com>"
+    }
+  }
+}
