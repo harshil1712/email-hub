@@ -1,15 +1,14 @@
 import { Badge, Button, Empty, Input, InputArea } from "@cloudflare/kumo";
 import { Link, useNavigate } from "@tanstack/react-router";
 import {
+  ArrowCounterClockwiseIcon,
   ArrowLeftIcon,
-  ArrowUpRightIcon,
   CaretDownIcon,
   CheckIcon,
   CirclesThreePlusIcon,
   DownloadSimpleIcon,
   EnvelopeSimpleIcon,
   EyeIcon,
-  LightningIcon,
   MagnifyingGlassIcon,
   PaperclipIcon,
   PaperPlaneTiltIcon,
@@ -19,20 +18,29 @@ import {
 } from "@phosphor-icons/react";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 
-import type { AttachmentHandle, AttachmentView, ComposeInput, ComposeResult, DeliveryStatusResponse, DraftResponse, MailboxSummary, MessageView, ProductDomainSummary, ReplyInput, SearchResponse, SearchResult, SendIntentResult, ThreadDetail, ThreadSummary } from "../lib/api";
+import type { AttachmentHandle, AttachmentView, ComposeInput, ComposeResult, DeliveryStatusResponse, DraftResponse, MailboxSummary, MessageView, ProductDomainSummary, ReplyInput, SearchResponse, SearchResult, SendIntentResult, ThreadCounts, ThreadDetail, ThreadStatusResponse, ThreadSummary } from "../lib/api";
+import { isThreadView, statusChangeRemovesFromView, THREAD_VIEWS, viewEmptyDescription, viewEmptyTitle, viewPath, viewTitle, type ThreadView } from "../lib/thread-views";
 import { AttachmentComposer, attachmentTotalBytes, formatBytes, selectAttachmentsForUpload, type PendingAttachment } from "./attachment-composer";
 import { DeliveryBadge, DeliveryBreakdown } from "./delivery-status";
 import { SafeHtmlFrame } from "./safe-html-frame";
 import { ThemeSwitcher } from "./theme-switcher";
 
 interface InboxAppProps {
+  view?: ThreadView;
   selectedThreadId?: string;
+}
+
+class ApiError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+    this.name = "ApiError";
+  }
 }
 
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, init);
   const body = (await response.json()) as T & { error?: string };
-  if (!response.ok) throw new Error(body.error || "Request failed");
+  if (!response.ok) throw new ApiError(body.error || "Request failed", response.status);
   return body;
 }
 
@@ -80,7 +88,8 @@ function isImageType(mimeType: string): boolean {
   return mimeType.toLowerCase().startsWith("image/");
 }
 
-export function InboxApp({ selectedThreadId }: InboxAppProps) {
+export function InboxApp({ view: viewProp, selectedThreadId }: InboxAppProps) {
+  const view: ThreadView = viewProp && isThreadView(viewProp) ? viewProp : "inbox";
   const navigate = useNavigate();
   const [productDomains, setProductDomains] = useState<ProductDomainSummary[]>([]);
   const [mailboxes, setMailboxes] = useState<MailboxSummary[]>([]);
@@ -115,19 +124,31 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
   const [composeAttachments, setComposeAttachments] = useState<PendingAttachment[]>([]);
   const composeKey = useRef<string | null>(null);
   const [replyAttachments, setReplyAttachments] = useState<PendingAttachment[]>([]);
+  const [counts, setCounts] = useState<ThreadCounts>({ inbox: 0, sent: 0, resolved: 0 });
+  const [resolving, setResolving] = useState(false);
+  const [replyOpen, setReplyOpen] = useState(false);
+  const [deliveryDetailsOpen, setDeliveryDetailsOpen] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
     let active = true;
+    const listParams = new URLSearchParams({ view });
+    if (productDomain !== "all") listParams.set("productDomain", productDomain);
+    const countParams = new URLSearchParams();
+    if (productDomain !== "all") countParams.set("productDomain", productDomain);
+
+    setLoading(true);
     Promise.all([
       api<ProductDomainSummary[]>("/api/product-domains"),
-      api<ThreadSummary[]>(`/api/threads${productDomain === "all" ? "" : `?productDomain=${productDomain}`}`),
+      api<ThreadSummary[]>(`/api/threads?${listParams.toString()}`),
       api<MailboxSummary[]>("/api/mailboxes"),
+      api<ThreadCounts>(`/api/threads/counts${countParams.toString() ? `?${countParams}` : ""}`),
     ])
-      .then(([productRows, threadRows, mailboxRows]) => {
+      .then(([productRows, threadRows, mailboxRows, countRows]) => {
         if (!active) return;
         setProductDomains(productRows);
         setThreads(threadRows);
         setMailboxes(mailboxRows);
+        setCounts(countRows);
         setComposeMailboxId((current) => mailboxRows.some((mailbox) => mailbox.id === current) ? current : mailboxRows[0]?.id || "");
         setLoading(false);
       })
@@ -139,13 +160,14 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
     return () => {
       active = false;
     };
-  }, [productDomain]);
+  }, [productDomain, view]);
 
   // Debounced server-side search. Clearing the query restores the normal
   // Product/Domain inbox list; a non-empty query searches D1 metadata (and, when
   // configured, full body) instead of filtering only the loaded page.
   useEffect(() => {
     const trimmed = query.trim();
+    let active = true;
     if (searchTimer.current) {
       clearTimeout(searchTimer.current);
       searchTimer.current = null;
@@ -158,8 +180,7 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
     }
     setSearching(true);
     searchTimer.current = setTimeout(() => {
-      let active = true;
-      const params = new URLSearchParams({ q: trimmed, limit: "20" });
+      const params = new URLSearchParams({ q: trimmed, limit: "20", view });
       if (productDomain !== "all") params.set("productDomain", productDomain);
       api<SearchResponse>(`/api/search?${params.toString()}`)
         .then((response) => {
@@ -175,17 +196,28 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
         .finally(() => {
           if (active) setSearching(false);
         });
-      return () => {
-        active = false;
-      };
     }, 300);
     return () => {
+      active = false;
       if (searchTimer.current) {
         clearTimeout(searchTimer.current);
         searchTimer.current = null;
       }
     };
-  }, [query, productDomain]);
+  }, [query, productDomain, view]);
+
+  // Clearing the view or Product/Domain filter resets search and reply state
+  // so stale results never sit under a new scope.
+  useEffect(() => {
+    setQuery("");
+    setSearchResults([]);
+    setFullBodyAvailable(true);
+    setSearching(false);
+    setReply("");
+    setReplyAttachments([]);
+    setReplyOpen(false);
+    setNotice(null);
+  }, [view, productDomain]);
 
   useEffect(() => {
     if (!selectedThreadId) {
@@ -193,6 +225,8 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
       setDeliveries(null);
       setDeliveryError(false);
       setReplyAttachments([]);
+      setReplyOpen(false);
+      setDeliveryDetailsOpen({});
       setHtmlBodies({});
       setLoadedHtmlKinds({});
       setRenderedHtml({});
@@ -202,6 +236,8 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
     setDeliveries(null);
     setDeliveryError(false);
     setReplyAttachments([]);
+    setReplyOpen(false);
+    setDeliveryDetailsOpen({});
     setHtmlBodies({});
     setLoadedHtmlKinds({});
     setRenderedHtml({});
@@ -242,7 +278,7 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
     return () => {
       active = false;
     };
-  }, [selectedThreadId]);
+  }, [selectedThreadId, view, productDomain]);
 
   const deliveryByMessageId = useMemo(() => {
     const index = new Map<string, DeliveryStatusResponse["messages"][number]>();
@@ -266,8 +302,6 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
         updatedAt: result.updatedAt,
       }))
     : threads;
-  const unreadTotal = productDomains.reduce((total, item) => total + item.unreadCount, 0);
-
   async function createDraft(): Promise<void> {
     if (!detail) return;
     setDrafting(true);
@@ -347,6 +381,7 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
       });
       setReply("");
       setReplyAttachments([]);
+      setReplyOpen(false);
       replyKey.current = null;
       setNotice("Reply sent");
       const updatedThread = await api<ThreadDetail>(`/api/threads/${detail.id}`);
@@ -360,6 +395,7 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
       void api<DeliveryStatusResponse>(`/api/threads/${detail.id}/deliveries`)
         .then((deliveryStatus) => setDeliveries(deliveryStatus))
         .catch(() => setDeliveryError(true));
+      void refreshCountsAndList();
     } catch (error) {
       // 503 means the provider acceptance is uncertain: surface an explicit
       // "do not send again automatically" message and do NOT auto-retry.
@@ -412,11 +448,21 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
       setComposeBody("");
       setComposeAttachments([]);
       composeKey.current = null;
-      const threadRows = await api<ThreadSummary[]>(
-        `/api/threads${productDomain === "all" ? "" : `?productDomain=${productDomain}`}`,
-      );
+      const listParams = new URLSearchParams({ view });
+      if (productDomain !== "all") listParams.set("productDomain", productDomain);
+      const countParams = new URLSearchParams();
+      if (productDomain !== "all") countParams.set("productDomain", productDomain);
+      const [threadRows, countRows] = await Promise.all([
+        api<ThreadSummary[]>(`/api/threads?${listParams.toString()}`),
+        api<ThreadCounts>(`/api/threads/counts${countParams.toString() ? `?${countParams}` : ""}`),
+      ]);
       setThreads(threadRows);
-      await navigate({ to: "/thread/$threadId", params: { threadId: result.threadId } });
+      setCounts(countRows);
+      await navigate({
+        to: "/thread/$threadId",
+        params: { threadId: result.threadId },
+        search: { view },
+      });
     } catch (error) {
       setComposeNotice(error instanceof Error ? error.message : "Unable to send email");
     } finally {
@@ -534,10 +580,103 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
     setComposeAttachments((current) => current.filter((a) => a.clientId !== clientId));
   }
 
+  async function refreshCountsAndList(): Promise<void> {
+    const listParams = new URLSearchParams({ view });
+    if (productDomain !== "all") listParams.set("productDomain", productDomain);
+    const countParams = new URLSearchParams();
+    if (productDomain !== "all") countParams.set("productDomain", productDomain);
+
+    const [threadRows, countRows] = await Promise.all([
+      api<ThreadSummary[]>(`/api/threads?${listParams.toString()}`),
+      api<ThreadCounts>(`/api/threads/counts${countParams.toString() ? `?${countParams}` : ""}`),
+    ]);
+    setThreads(threadRows);
+    setCounts(countRows);
+
+    if (query.trim()) {
+      const params = new URLSearchParams({ q: query.trim(), limit: "20", view });
+      if (productDomain !== "all") params.set("productDomain", productDomain);
+      const response = await api<SearchResponse>(`/api/search?${params.toString()}`);
+      setSearchResults(response.results);
+      setFullBodyAvailable(response.fullBodyAvailable);
+    }
+  }
+
+  async function changeThreadStatus(action: "resolve" | "reopen"): Promise<void> {
+    if (!detail) return;
+    setResolving(true);
+    setNotice(null);
+    try {
+      const result = await api<ThreadStatusResponse>(`/api/threads/${detail.id}/${action}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ stateRevision: detail.stateRevision }),
+      });
+      const committedNotice = action === "resolve" ? "Resolved" : "Reopened";
+      try {
+        await refreshCountsAndList();
+      } catch (refreshError) {
+        // The status change already committed; do not report it as a failure.
+        setNotice(`${committedNotice}; refresh to update the list`);
+        if (statusChangeRemovesFromView(view, action)) {
+          await navigate({ to: viewPath(view) });
+        } else {
+          // Keep the committed detail state visible until the user refreshes.
+          setDetail((current) =>
+            current
+              ? {
+                  ...current,
+                  status: result.status,
+                  stateRevision: result.stateRevision,
+                  contentRevision: result.contentRevision,
+                }
+              : current,
+          );
+        }
+        return;
+      }
+      setNotice(committedNotice);
+      if (statusChangeRemovesFromView(view, action)) {
+        await navigate({ to: viewPath(view) });
+      } else {
+        setDetail((current) =>
+          current
+            ? {
+                ...current,
+                status: result.status,
+                stateRevision: result.stateRevision,
+                contentRevision: result.contentRevision,
+              }
+            : current,
+        );
+        try {
+          const updated = await api<ThreadDetail>(`/api/threads/${detail.id}`);
+          setDetail(updated);
+        } catch {
+          setNotice(`${committedNotice}; refresh to update the thread`);
+        }
+      }
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 409) {
+        setNotice("This thread changed; reloading…");
+        try {
+          const updated = await api<ThreadDetail>(`/api/threads/${detail.id}`);
+          setDetail(updated);
+        } catch (reloadError) {
+          setNotice(reloadError instanceof Error ? reloadError.message : "Unable to reload thread");
+        }
+      } else {
+        setNotice(error instanceof Error ? error.message : "Unable to update thread");
+      }
+    } finally {
+      setResolving(false);
+    }
+  }
+
   return (
     <main className={`app-shell ${detail ? "has-detail" : ""}`}>
       <aside className="product-rail">
-        <div className="brand-mark" aria-label="Relay home">
+        <div className="brand-mark" role="img" aria-label="Relay home">
           <EnvelopeSimpleIcon size={21} weight="fill" />
         </div>
         <div className="rail-products">
@@ -569,18 +708,31 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
 
       <section className="inbox-column">
         <header className="inbox-header">
-          <div>
-            <p className="eyebrow">Unified workspace</p>
-            <h1>Inbox</h1>
-          </div>
+          <h1>{viewTitle(view)}</h1>
           <div className="inbox-header-actions">
             <ThemeSwitcher />
-            <Badge variant="secondary">{unreadTotal} unread</Badge>
             <Button size="sm" onClick={() => setComposeOpen(true)} disabled={mailboxes.length === 0}>
               <PlusIcon size={14} weight="bold" /> Compose
             </Button>
           </div>
         </header>
+
+        <nav className="view-nav" aria-label="Thread views">
+          <ul>
+            {THREAD_VIEWS.map((viewKey) => (
+              <li key={viewKey}>
+                <Link
+                  className={`view-tab ${view === viewKey ? "active" : ""}`}
+                  to={viewPath(viewKey)}
+                  aria-current={view === viewKey ? "page" : undefined}
+                >
+                  {viewTitle(viewKey)}
+                  <Badge variant="secondary" className="view-count">{counts[viewKey]}</Badge>
+                </Link>
+              </li>
+            ))}
+          </ul>
+        </nav>
 
         <div className="inbox-controls">
           <div className="search-wrap">
@@ -592,9 +744,6 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
               onValueChange={setQuery}
             />
           </div>
-          <button className="filter-button">
-            Latest <CaretDownIcon size={13} />
-          </button>
         </div>
 
         {searchingActive && !fullBodyAvailable && (
@@ -603,7 +752,7 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
           </div>
         )}
 
-        <div className="thread-list" aria-label="Email threads">
+        <section className="thread-list" aria-label="Email threads">
           {searching && searchingActive ? (
             <div className="loading-stack">
               <span />
@@ -612,8 +761,8 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
             </div>
           ) : visibleThreads.length === 0 ? (
             <Empty
-              title="Nothing here"
-              description={searchingActive ? "No email matches this search." : "No email matches this view."}
+              title={viewEmptyTitle(view)}
+              description={viewEmptyDescription(view, searchingActive)}
             />
           ) : (
             visibleThreads.map((thread) => (
@@ -621,6 +770,7 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
                 key={thread.id}
                 to="/thread/$threadId"
                 params={{ threadId: thread.id }}
+                search={{ view }}
                 className={`thread-row ${thread.unread ? "unread" : ""} ${selectedThreadId === thread.id ? "selected" : ""}`}
               >
                 <span className="sender-avatar">{initials(thread.participantName, thread.participantAddress)}</span>
@@ -635,11 +785,10 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
                     {thread.mailboxName}
                   </span>
                 </span>
-                {thread.unread && <span className="unread-dot" />}
               </Link>
             ))
           )}
-        </div>
+        </section>
 
         <footer className="inbox-footer">
           <span>{visibleThreads.length} conversations</span>
@@ -663,11 +812,11 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
               <Button
                 className="mobile-back"
                 variant="ghost"
-                shape="square"
-                aria-label="Back to inbox"
-                onClick={() => void navigate({ to: "/" })}
+                aria-label={`Back to ${viewTitle(view).toLowerCase()}`}
+                onClick={() => void navigate({ to: viewPath(view) })}
               >
                 <ArrowLeftIcon size={18} />
+                <span>{viewTitle(view)}</span>
               </Button>
               <div>
                 <p className="eyebrow">Email thread · {detail.messages.length} {detail.messages.length === 1 ? "message" : "messages"}</p>
@@ -680,21 +829,30 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
                   </span>
                 </div>
               </div>
-              <Button variant="outline" size="sm">
-                <ArrowUpRightIcon size={14} /> Open profile
-              </Button>
+              {detail.status === "active" ? (
+                <Button
+                  className="thread-action"
+                  variant="outline"
+                  size="sm"
+                  disabled={resolving}
+                  onClick={() => void changeThreadStatus("resolve")}
+                >
+                  <CheckIcon size={14} /> {resolving ? "Resolving…" : "Resolve"}
+                </Button>
+              ) : detail.status === "resolved" ? (
+                <Button
+                  className="thread-action"
+                  variant="outline"
+                  size="sm"
+                  disabled={resolving}
+                  onClick={() => void changeThreadStatus("reopen")}
+                >
+                  <ArrowCounterClockwiseIcon size={14} /> {resolving ? "Reopening…" : "Reopen"}
+                </Button>
+              ) : null}
             </header>
 
             <div className="conversation-scroll">
-              <div className="ai-summary">
-                <span className="summary-icon"><LightningIcon size={16} weight="fill" /></span>
-                <div>
-                  <p className="eyebrow">Thread signal</p>
-                  <p>{detail.preview}</p>
-                </div>
-                <Badge variant="secondary">AI</Badge>
-              </div>
-
               {deliveryError && (
                 <p className="delivery-unavailable-note" role="note">
                   Delivery status is unavailable right now.
@@ -723,7 +881,6 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
                         <div className="message-addresses">
                           <div className="message-sender-line">
                             <strong>{mine ? detail.mailboxName : detail.participantName || detail.participantAddress}</strong>
-                            <span className="message-direction">{mine ? "Sent" : "Received"}</span>
                             {mine && delivery && <DeliveryBadge recipients={delivery.recipients} />}
                           </div>
                           {expanded ? (
@@ -820,7 +977,28 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
                           })}
                           </div>
                         )}
-                        {mine && delivery && <DeliveryBreakdown message={delivery} />}
+                        {mine && delivery && (
+                          <div className="delivery-disclosure">
+                            <button
+                              type="button"
+                              className="delivery-details-toggle"
+                              aria-expanded={deliveryDetailsOpen[message.id] ?? false}
+                              aria-controls={`delivery-details-${message.id}`}
+                              onClick={() => setDeliveryDetailsOpen((current) => ({
+                                ...current,
+                                [message.id]: !(current[message.id] ?? false),
+                              }))}
+                            >
+                              Delivery details
+                              <CaretDownIcon size={13} aria-hidden="true" />
+                            </button>
+                            {deliveryDetailsOpen[message.id] && (
+                              <div id={`delivery-details-${message.id}`}>
+                                <DeliveryBreakdown message={delivery} />
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </div>}
                     </article>
                   );
@@ -848,50 +1026,67 @@ export function InboxApp({ selectedThreadId }: InboxAppProps) {
               </div>
             )}
 
-            <form className="composer" onSubmit={(event) => void sendReply(event)}>
+            <div className="composer">
               {notice && <div className="notice">{notice}</div>}
-              <div className="reply-sheet">
-                <div className="composer-topline">
-                  <span className="reply-label">Reply</span>
-                  <button type="button" onClick={() => void createDraft()} disabled={drafting}>
-                    <SparkleIcon size={15} weight="fill" /> {drafting ? "Drafting..." : "Draft with AI"}
-                  </button>
-                </div>
-                <div className="composer-envelope">
-                  <span>From</span><strong>{detail.mailboxAddress}</strong>
-                  <span>To</span>
-                  <strong>
-                    {detail.participantName ? `${detail.participantName} <${detail.participantAddress}>` : detail.participantAddress}
-                  </strong>
-                </div>
-                <InputArea
-                  aria-label="Reply"
-                  placeholder="Write your reply…"
-                  value={reply}
-                  onValueChange={(value) => {
-                    setReply(value);
-                    replyKey.current = null;
-                  }}
-                  rows={4}
-                />
-                <div className="composer-attachments">
-                  <AttachmentComposer
-                    id="reply-attachments"
-                    label="Attach files to reply"
-                    attachments={replyAttachments}
-                    disabled={sending}
-                    onSelect={handleReplyFileSelect}
-                    onRemove={removeReplyAttachment}
+              {!replyOpen ? (
+                <button
+                  type="button"
+                  className="reply-launcher"
+                  aria-expanded="false"
+                  aria-controls="reply-composer"
+                  onClick={() => setReplyOpen(true)}
+                >
+                  <span className="reply-launcher-avatar">{detail.mailboxName.slice(0, 1)}</span>
+                  <span>Reply…</span>
+                </button>
+              ) : (
+                <form id="reply-composer" className="reply-sheet" onSubmit={(event) => void sendReply(event)}>
+                  <div className="composer-topline">
+                    <span className="reply-label">Reply</span>
+                    <div className="composer-topline-actions">
+                      <button type="button" onClick={() => void createDraft()} disabled={drafting}>
+                        <SparkleIcon size={15} weight="fill" /> {drafting ? "Drafting..." : "Draft with AI"}
+                      </button>
+                      <button
+                        type="button"
+                        className="composer-collapse"
+                        aria-label="Collapse reply composer"
+                        aria-expanded="true"
+                        aria-controls="reply-composer"
+                        onClick={() => setReplyOpen(false)}
+                      >
+                        <CaretDownIcon size={15} />
+                      </button>
+                    </div>
+                  </div>
+                  <InputArea
+                    aria-label="Reply"
+                    placeholder="Write your reply…"
+                    value={reply}
+                    onValueChange={(value) => {
+                      setReply(value);
+                      replyKey.current = null;
+                    }}
+                    rows={4}
                   />
-                </div>
-                <div className="composer-actions">
-                  <span><SparkleIcon size={13} /> AI suggestions require your approval</span>
-                  <Button type="submit" disabled={!reply.trim() || sending || replyAttachments.some((a) => a.status !== "done")}>
-                    <PaperPlaneTiltIcon size={15} weight="fill" /> {sending ? "Sending" : "Send reply"}
-                  </Button>
-                </div>
-              </div>
-            </form>
+                  <div className="composer-attachments">
+                    <AttachmentComposer
+                      id="reply-attachments"
+                      label="Attach files to reply"
+                      attachments={replyAttachments}
+                      disabled={sending}
+                      onSelect={handleReplyFileSelect}
+                      onRemove={removeReplyAttachment}
+                    />
+                  </div>
+                  <div className="composer-actions">
+                    <Button type="submit" disabled={!reply.trim() || sending || replyAttachments.some((a) => a.status !== "done")}>
+                      <PaperPlaneTiltIcon size={15} weight="fill" /> {sending ? "Sending" : "Send reply"}
+                    </Button>
+                  </div>
+                </form>
+              )}
+            </div>
           </>
         )}
       </section>

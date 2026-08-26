@@ -1,6 +1,6 @@
 import { getAgentByName, routeAgentEmail } from "agents";
 import { createSecureReplyEmailResolver } from "agents/email";
-import { and, desc, eq, lt, ne, sql, type SQL } from "drizzle-orm";
+import { and, count, countDistinct, desc, eq, lt, ne, sql, type SQL } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/d1";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
@@ -49,6 +49,12 @@ import {
   RECONCILE_PAGE_SIZE,
   nextCursorForPage,
 } from "./reconciliation";
+import {
+  isThreadView,
+  normalizeThreadView,
+  threadViewCondition,
+  type ThreadView,
+} from "./thread-views";
 import { SEND_ERROR_MESSAGES } from "./send-intent";
 import { ThreadAgent, type ThreadDetailResult, type ThreadDeliveriesResult } from "./thread-agent";
 import {
@@ -158,9 +164,11 @@ app.get("/api/threads", async (context) => {
   if (!grantHasScope(auth, "threads:read")) return context.json({ error: "Insufficient scope" }, 403);
   const mailboxId = context.req.query("mailbox");
   const productDomainId = context.req.query("productDomain");
+  const view = normalizeThreadView(context.req.query("view"));
 
   const conditions = tokenBoundaryConditions(auth);
   conditions.push(sql`${threads.messageCount} > 0`);
+  conditions.push(threadViewCondition(view));
   if (mailboxId) conditions.push(eq(threads.mailboxId, mailboxId));
   if (productDomainId) {
     conditions.push(
@@ -180,6 +188,7 @@ app.get("/api/threads", async (context) => {
       preview: threads.preview,
       unread: threads.unread,
       messageCount: threads.messageCount,
+      status: threads.status,
       updatedAt: threads.updatedAt,
     })
     .from(threads)
@@ -194,10 +203,64 @@ app.get("/api/threads", async (context) => {
   return context.json(response);
 });
 
+/**
+ * Returns the scoped thread counts for the three list views. Sent overlaps
+ * with inbox/resolved by design (a resolved thread with outbound mail is still
+ * counted in sent). All counts respect the caller's Product/Domain + mailbox
+ * boundary.
+ */
+app.get("/api/threads/counts", async (context) => {
+  const db = drizzle(context.env.DB);
+  const auth = context.get("auth");
+  if (!grantHasScope(auth, "threads:read")) return context.json({ error: "Insufficient scope" }, 403);
+  const mailboxId = context.req.query("mailbox");
+  const productDomainId = context.req.query("productDomain");
+
+  const baseConditions = [...tokenBoundaryConditions(auth)];
+  if (mailboxId) baseConditions.push(eq(threads.mailboxId, mailboxId));
+  if (productDomainId) baseConditions.push(sql`${mailboxes.productDomainId} = ${productDomainId}`);
+
+  const activeConditions = [...baseConditions, eq(threads.status, "active"), sql`${threads.messageCount} > 0`];
+  const resolvedConditions = [...baseConditions, eq(threads.status, "resolved"), sql`${threads.messageCount} > 0`];
+  const sentConditions = [
+    ...baseConditions,
+    ne(threads.status, "tombstoned"),
+    sql`EXISTS (SELECT 1 FROM outbound_routes WHERE outbound_routes.thread_id = ${threads.id})`,
+  ];
+
+  const [inboxRow, resolvedRow, sentRow] = await Promise.all([
+    db
+      .select({ count: count() })
+      .from(threads)
+      .innerJoin(mailboxes, eq(mailboxes.id, threads.mailboxId))
+      .where(and(...activeConditions))
+      .then((rows) => rows[0]),
+    db
+      .select({ count: count() })
+      .from(threads)
+      .innerJoin(mailboxes, eq(mailboxes.id, threads.mailboxId))
+      .where(and(...resolvedConditions))
+      .then((rows) => rows[0]),
+    db
+      .select({ count: countDistinct(threads.id) })
+      .from(threads)
+      .innerJoin(mailboxes, eq(mailboxes.id, threads.mailboxId))
+      .where(and(...sentConditions))
+      .then((rows) => rows[0]),
+  ]);
+
+  return context.json({
+    inbox: inboxRow?.count ?? 0,
+    resolved: resolvedRow?.count ?? 0,
+    sent: sentRow?.count ?? 0,
+  } satisfies import("../src/lib/api").ThreadCounts);
+});
+
 const searchSchema = z.object({
   q: z.string().trim().max(200).optional().default(""),
   productDomain: z.string().optional().nullable(),
   mailbox: z.string().optional().nullable(),
+  view: z.enum(["inbox", "sent", "resolved"]).optional().nullable(),
   cursor: z.string().optional().nullable(),
   limit: z.coerce.number().int().min(1).max(50).optional().default(20),
 });
@@ -208,8 +271,9 @@ app.get("/api/search", async (context) => {
   const db = drizzle(context.env.DB);
   const auth = context.get("auth");
   if (!grantHasScope(auth, "threads:read")) return context.json({ error: "Insufficient scope" }, 403);
-  const { q, productDomain, mailbox, cursor, limit } = parsed.data;
+  const { q, productDomain, mailbox, view, cursor, limit } = parsed.data;
   const parsedCursor = parseSearchCursor(cursor);
+  const normalizedView = normalizeThreadView(view);
 
   // Bounded D1 metadata search: subject, participant, preview with
   // Product/Domain/mailbox/status filters and stable cursor ordering. This is
@@ -221,6 +285,7 @@ app.get("/api/search", async (context) => {
     cursor: parsedCursor,
   });
   conditions.push(sql`${threads.messageCount} > 0`);
+  conditions.push(threadViewCondition(normalizedView));
   // Confine a token's search to its Product/Domain + mailbox boundary.
   conditions.push(...tokenBoundaryConditions(auth));
   const rows = await db
@@ -243,6 +308,7 @@ app.get("/api/search", async (context) => {
     preview: row.preview,
     snippet: row.preview,
     messageCount: row.messageCount,
+    status: row.status,
     updatedAt: row.updatedAt.toISOString(),
   }));
 
@@ -270,7 +336,7 @@ app.get("/api/search", async (context) => {
       const authorizedSummaries = await fetchAuthorizedSearchSummaries(
         db,
         threadIds,
-        { productDomain, mailbox },
+        { productDomain, mailbox, view: normalizedView },
         auth,
       );
       const fullBodySummaries = attachSnippets(authorizedSummaries, hits);
@@ -306,6 +372,7 @@ app.get("/api/threads/:threadId", async (context) => {
       preview: threads.preview,
       unread: threads.unread,
       messageCount: threads.messageCount,
+      status: threads.status,
       updatedAt: threads.updatedAt,
     })
     .from(threads)
@@ -341,6 +408,7 @@ app.get("/api/threads/:threadId", async (context) => {
     ...thread,
     mailboxAddress: thread.mailboxAddress,
     unread: detail.unread,
+    status: detail.status,
     messageCount: detail.messageCount,
     contentRevision: detail.contentRevision,
     stateRevision: detail.stateRevision,
@@ -779,6 +847,84 @@ app.post("/api/threads/:threadId/read", async (context) => {
   }
 });
 
+const statusChangeSchema = z.object({ stateRevision: z.number().int().nonnegative() });
+
+/**
+ * Resolves (archives/closes) an active thread. Requires `threads:write` and
+ * preserves the Product/Domain + mailbox boundary. The `stateRevision` guard
+ * rejects stale clients with a concise 409 so they can reload and confirm.
+ */
+app.post("/api/threads/:threadId/resolve", async (context) => {
+  const parsed = statusChangeSchema.safeParse(await context.req.json().catch(() => null));
+  if (!parsed.success) return context.json({ error: "Invalid state revision" }, 400);
+  const threadId = context.req.param("threadId");
+  const auth = context.get("auth");
+  if (!grantHasScope(auth, "threads:write")) return context.json({ error: "Insufficient scope" }, 403);
+
+  const db = drizzle(context.env.DB);
+  const [thread] = await db
+    .select({ id: threads.id, mailboxId: threads.mailboxId })
+    .from(threads)
+    .where(and(eq(threads.id, threadId), ne(threads.status, "tombstoned")))
+    .limit(1);
+  if (!thread) return context.json({ error: "Thread not found" }, 404);
+  if (!(await threadInBoundary(context.env, auth, { mailboxId: thread.mailboxId }))) {
+    return context.json({ error: "Thread not found" }, 404);
+  }
+
+  try {
+    const agent = await getAgentByName<Env, ThreadAgent>(context.env.ThreadAgent, threadId);
+    const result = await agent.resolveThread({ stateRevision: parsed.data.stateRevision, actor: context.get("actor") });
+    return context.json(result);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Unable to resolve thread";
+    if (message === "Thread state changed; reload and try again" || message === "Thread status cannot be changed") {
+      return context.json({ error: message }, 409);
+    }
+    if (message === "Thread not found") return context.json({ error: message }, 404);
+    console.error("Resolve thread failed", { threadId, error });
+    return context.json({ error: "Unable to resolve thread" }, 500);
+  }
+});
+
+/**
+ * Reopens a resolved thread back to active. Requires `threads:write` and
+ * preserves the Product/Domain + mailbox boundary. The `stateRevision` guard
+ * rejects stale clients with a concise 409 so they can reload and confirm.
+ */
+app.post("/api/threads/:threadId/reopen", async (context) => {
+  const parsed = statusChangeSchema.safeParse(await context.req.json().catch(() => null));
+  if (!parsed.success) return context.json({ error: "Invalid state revision" }, 400);
+  const threadId = context.req.param("threadId");
+  const auth = context.get("auth");
+  if (!grantHasScope(auth, "threads:write")) return context.json({ error: "Insufficient scope" }, 403);
+
+  const db = drizzle(context.env.DB);
+  const [thread] = await db
+    .select({ id: threads.id, mailboxId: threads.mailboxId })
+    .from(threads)
+    .where(and(eq(threads.id, threadId), ne(threads.status, "tombstoned")))
+    .limit(1);
+  if (!thread) return context.json({ error: "Thread not found" }, 404);
+  if (!(await threadInBoundary(context.env, auth, { mailboxId: thread.mailboxId }))) {
+    return context.json({ error: "Thread not found" }, 404);
+  }
+
+  try {
+    const agent = await getAgentByName<Env, ThreadAgent>(context.env.ThreadAgent, threadId);
+    const result = await agent.reopenThread({ stateRevision: parsed.data.stateRevision, actor: context.get("actor") });
+    return context.json(result);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Unable to reopen thread";
+    if (message === "Thread state changed; reload and try again" || message === "Thread status cannot be changed") {
+      return context.json({ error: message }, 409);
+    }
+    if (message === "Thread not found") return context.json({ error: message }, 404);
+    console.error("Reopen thread failed", { threadId, error });
+    return context.json({ error: "Unable to reopen thread" }, 500);
+  }
+});
+
 const draftSchema = z.object({ basedOnContentRevision: z.number().int().nonnegative() });
 
 app.post("/api/threads/:threadId/draft", async (context) => {
@@ -1185,14 +1331,14 @@ function cleanSearchSnippet(text: string): string {
 async function fetchAuthorizedSearchSummaries(
   db: ReturnType<typeof drizzle>,
   threadIds: string[],
-  filters: { productDomain?: string | null; mailbox?: string | null },
+  filters: { productDomain?: string | null; mailbox?: string | null; view?: ThreadView },
   auth: AuthContext,
 ): Promise<ThreadSearchResult[]> {
   if (threadIds.length === 0) return [];
   const conditions: SQL[] = [
     sql`${threads.id} IN (${sql.join(threadIds, sql`, `)})`,
-    ne(threads.status, "tombstoned"),
   ];
+  conditions.push(threadViewCondition(filters.view ?? "inbox"));
   if (filters.mailbox) conditions.push(eq(threads.mailboxId, filters.mailbox));
   if (filters.productDomain) conditions.push(eq(mailboxes.productDomainId, filters.productDomain));
   // A token may never see a full-body hit outside its Product/Domain + mailbox
@@ -1209,6 +1355,7 @@ async function fetchAuthorizedSearchSummaries(
       participantAddress: threads.participantAddress,
       preview: threads.preview,
       messageCount: threads.messageCount,
+      status: threads.status,
       updatedAt: threads.updatedAt,
     })
     .from(threads)
@@ -1225,6 +1372,7 @@ async function fetchAuthorizedSearchSummaries(
     preview: row.preview,
     snippet: row.preview,
     messageCount: row.messageCount,
+    status: row.status,
     updatedAt: row.updatedAt.toISOString(),
   }));
 }

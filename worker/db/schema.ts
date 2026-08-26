@@ -60,7 +60,7 @@ export const threads = sqliteTable(
     unread: integer("unread", { mode: "boolean" }).notNull().default(true),
     messageCount: integer("message_count").notNull().default(1),
     agentName: text("agent_name"),
-    status: text("status", { enum: ["active", "migrating", "tombstoned"] })
+    status: text("status", { enum: ["active", "resolved", "migrating", "tombstoned"] })
       .notNull()
       .default("active"),
     agentContentRevision: integer("agent_content_revision").notNull().default(0),
@@ -78,6 +78,8 @@ export const threads = sqliteTable(
   },
   (table) => [
     index("threads_mailbox_updated").on(table.mailboxId, table.updatedAt),
+    index("threads_status_mailbox_updated").on(table.status, table.mailboxId, table.updatedAt),
+    index("threads_status_updated").on(table.status, table.updatedAt),
     index("threads_projection_seq").on(table.projectionSequence),
     index("threads_search_status").on(table.searchStatus),
     foreignKey({ columns: [table.tombstoneThreadId], foreignColumns: [table.id] }),
@@ -168,6 +170,7 @@ export const outboundRoutes = sqliteTable(
     messageId: text("message_id"),
     createdAt: integer("created_at", { mode: "timestamp" }).notNull(),
   },
+  (table) => [index("outbound_routes_thread_created").on(table.threadId, table.createdAt)],
 );
 
 export const inboundObjects = sqliteTable(

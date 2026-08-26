@@ -20,6 +20,7 @@ function summary(threadId: string, subject: string, snippet = "preview"): Thread
     preview: "preview",
     snippet,
     messageCount: 1,
+    status: "active",
     updatedAt: "2026-08-06T00:00:00Z",
   };
 }

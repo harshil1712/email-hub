@@ -20,7 +20,7 @@ export interface ThreadProjectionPayload {
   preview: string;
   unread: boolean;
   messageCount: number;
-  status: "active" | "migrating" | "tombstoned";
+  status: "active" | "resolved" | "migrating" | "tombstoned";
   agentContentRevision: number;
   agentStateRevision: number;
   projectionSequence: number;

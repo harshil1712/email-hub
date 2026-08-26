@@ -400,6 +400,129 @@ describe("ThreadAgent SQL binding and ordering (runtime)", () => {
     expect(view.awaitingEvents).toBe(true);
   });
 
+  it("reopens a resolved thread atomically on canonical inbound commit", () => {
+    const db = makeDb();
+    db.prepare(
+      `INSERT INTO thread_state (
+         thread_id, mailbox_id, subject, status, unread, content_revision,
+         state_revision, projection_sequence, message_count, participant_name,
+         participant_address, last_activity_at, created_at
+       ) VALUES (?, ?, ?, 'resolved', 0, 2, 5, 7, 2, 'Casey', 'casey@example.net', 1000, 1000)`,
+    ).run("t1", "support", "Subject");
+
+    // Mirror ingestCanonicalInbound's UPDATE: bump content/message/projection,
+    // set unread, and reopen a resolved thread (status -> active, state_revision++).
+    db.prepare(
+      `UPDATE thread_state SET
+         message_count = message_count + 1,
+         content_revision = content_revision + 1,
+         projection_sequence = projection_sequence + 1,
+         unread = 1,
+         status = CASE WHEN status = 'resolved' THEN 'active' ELSE status END,
+         state_revision = CASE WHEN status = 'resolved' THEN state_revision + 1 ELSE state_revision END,
+         last_activity_at = ?
+       WHERE thread_id = ?`,
+    ).run(2000, "t1");
+
+    const state = db.prepare("SELECT status, unread, message_count, content_revision, state_revision, projection_sequence FROM thread_state WHERE thread_id = ?").get("t1") as {
+      status: string;
+      unread: number;
+      message_count: number;
+      content_revision: number;
+      state_revision: number;
+      projection_sequence: number;
+    };
+    expect(state.status).toBe("active");
+    expect(state.unread).toBe(1);
+    expect(state.message_count).toBe(3);
+    expect(state.content_revision).toBe(3);
+    expect(state.state_revision).toBe(6);
+    expect(state.projection_sequence).toBe(8);
+  });
+
+  it("leaves an active thread status unchanged during inbound commit", () => {
+    const db = makeDb();
+    db.prepare(
+      `INSERT INTO thread_state (
+         thread_id, mailbox_id, subject, status, unread, content_revision,
+         state_revision, projection_sequence, message_count, participant_name,
+         participant_address, last_activity_at, created_at
+       ) VALUES (?, ?, ?, 'active', 0, 2, 5, 7, 2, 'Casey', 'casey@example.net', 1000, 1000)`,
+    ).run("t1", "support", "Subject");
+
+    db.prepare(
+      `UPDATE thread_state SET
+         message_count = message_count + 1,
+         content_revision = content_revision + 1,
+         projection_sequence = projection_sequence + 1,
+         unread = 1,
+         status = CASE WHEN status = 'resolved' THEN 'active' ELSE status END,
+         state_revision = CASE WHEN status = 'resolved' THEN state_revision + 1 ELSE state_revision END,
+         last_activity_at = ?
+       WHERE thread_id = ?`,
+    ).run(2000, "t1");
+
+    const state = db.prepare("SELECT status, state_revision FROM thread_state WHERE thread_id = ?").get("t1") as {
+      status: string;
+      state_revision: number;
+    };
+    expect(state.status).toBe("active");
+    expect(state.state_revision).toBe(5);
+  });
+
+  it("transitioning status resolves/reopens with state_revision bump", () => {
+    const db = makeDb();
+    db.prepare(
+      `INSERT INTO thread_state (
+         thread_id, mailbox_id, subject, status, unread, content_revision,
+         state_revision, projection_sequence, message_count, participant_name,
+         participant_address, last_activity_at, created_at
+       ) VALUES (?, ?, ?, 'active', 1, 2, 5, 7, 2, 'Casey', 'casey@example.net', 1000, 1000)`,
+    ).run("t1", "support", "Subject");
+
+    // Resolve: status -> resolved, unread -> 0, state_revision++, projection_sequence++.
+    db.prepare(
+      `UPDATE thread_state SET
+         status = ?,
+         unread = ?,
+         state_revision = state_revision + 1,
+         projection_sequence = projection_sequence + 1
+       WHERE thread_id = ?`,
+    ).run("resolved", 0, "t1");
+
+    let state = db.prepare("SELECT status, unread, state_revision, projection_sequence FROM thread_state WHERE thread_id = ?").get("t1") as {
+      status: string;
+      unread: number;
+      state_revision: number;
+      projection_sequence: number;
+    };
+    expect(state.status).toBe("resolved");
+    expect(state.unread).toBe(0);
+    expect(state.state_revision).toBe(6);
+    expect(state.projection_sequence).toBe(8);
+
+    // Reopen: status -> active, unread -> 1, state_revision++, projection_sequence++.
+    db.prepare(
+      `UPDATE thread_state SET
+         status = ?,
+         unread = ?,
+         state_revision = state_revision + 1,
+         projection_sequence = projection_sequence + 1
+       WHERE thread_id = ?`,
+    ).run("active", 1, "t1");
+
+    state = db.prepare("SELECT status, unread, state_revision, projection_sequence FROM thread_state WHERE thread_id = ?").get("t1") as {
+      status: string;
+      unread: number;
+      state_revision: number;
+      projection_sequence: number;
+    };
+    expect(state.status).toBe("active");
+    expect(state.unread).toBe(1);
+    expect(state.state_revision).toBe(7);
+    expect(state.projection_sequence).toBe(9);
+  });
+
   it("applies the V6 migration leaving sanitized HTML cache columns present", () => {
     const db = makeDb();
     const cols = (db.prepare("PRAGMA table_info(messages)").all() as { name: string }[]).map((c) => c.name);
@@ -508,5 +631,397 @@ describe("ThreadAgent SQL binding and ordering (runtime)", () => {
     expect(cached.sanitized_html).toContain("<p>Hello </p>");
     expect(cached.sanitized_html).not.toContain("<script>");
     expect(cached.sanitized_html_policy_version).toBe(INBOUND_HTML_POLICY_VERSION);
+  });
+
+  // ---- Resolve / reopen lifecycle (SQL-level) ----------------------------------
+
+  function insertThreadState(
+    db: DatabaseSync,
+    overrides: {
+      threadId?: string;
+      status?: "active" | "resolved" | "migrating" | "tombstoned";
+      unread?: number;
+      contentRevision?: number;
+      stateRevision?: number;
+      projectionSequence?: number;
+      messageCount?: number;
+    } = {},
+  ): void {
+    db.prepare(
+      `INSERT INTO thread_state (
+         thread_id, mailbox_id, subject, status, unread, content_revision,
+         state_revision, projection_sequence, message_count, participant_name,
+         participant_address, last_activity_at, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      overrides.threadId ?? "t1",
+      "support",
+      "Subject",
+      overrides.status ?? "active",
+      overrides.unread ?? 1,
+      overrides.contentRevision ?? 2,
+      overrides.stateRevision ?? 5,
+      overrides.projectionSequence ?? 7,
+      overrides.messageCount ?? 2,
+      "Casey",
+      "casey@example.net",
+      1000,
+      1000,
+    );
+  }
+
+  function selectState(db: DatabaseSync, threadId = "t1") {
+    return db
+      .prepare(
+        "SELECT status, unread, content_revision, state_revision, projection_sequence, message_count FROM thread_state WHERE thread_id = ?",
+      )
+      .get(threadId) as {
+      status: string;
+      unread: number;
+      content_revision: number;
+      state_revision: number;
+      projection_sequence: number;
+      message_count: number;
+    };
+  }
+
+  function transitionStatusSql(
+    db: DatabaseSync,
+    input: {
+      threadId: string;
+      target: "active" | "resolved";
+      expectedStateRevision: number;
+      actor: { subject: string; email: string };
+      now: number;
+    },
+  ): { changed: boolean; reason?: string } {
+    // Mirror the application-level guard that transitionStatus performs before
+    // committing any mutation.
+    const state = db
+      .prepare("SELECT status, state_revision, mailbox_id FROM thread_state WHERE thread_id = ?")
+      .get(input.threadId) as { status: string; state_revision: number; mailbox_id: string } | undefined;
+    if (!state) return { changed: false, reason: "Thread not found" };
+    if (state.status !== "active" && state.status !== "resolved") {
+      return { changed: false, reason: "Thread status cannot be changed" };
+    }
+    if (input.expectedStateRevision !== state.state_revision) {
+      return { changed: false, reason: "Thread state changed; reload and try again" };
+    }
+    if (state.status === input.target) {
+      return { changed: false, reason: "no-op" };
+    }
+
+    const action = input.target === "active" ? "thread.reopened" : "thread.resolved";
+    db.prepare(
+      `UPDATE thread_state SET
+         status = ?,
+         unread = ?,
+         state_revision = state_revision + 1,
+         projection_sequence = projection_sequence + 1
+       WHERE thread_id = ?`,
+    ).run(input.target, input.target === "active" ? 1 : 0, input.threadId);
+
+    const projectedState = db
+      .prepare("SELECT projection_sequence, status, unread, message_count, subject, participant_name, participant_address, content_revision, state_revision, last_activity_at FROM thread_state WHERE thread_id = ?")
+      .get(input.threadId) as {
+      projection_sequence: number;
+      status: string;
+      unread: number;
+      message_count: number;
+      subject: string;
+      participant_name: string | null;
+      participant_address: string;
+      content_revision: number;
+      state_revision: number;
+      last_activity_at: number;
+    };
+
+    // The real payload derives preview from the latest canonical message; for
+    // SQL-level lifecycle testing a bounded placeholder is sufficient.
+    const preview =
+      (
+        db
+          .prepare("SELECT plain_text FROM messages ORDER BY thread_seq DESC LIMIT 1")
+          .get() as { plain_text: string } | undefined
+      )?.plain_text ?? "";
+
+    const threadProjectionPayload = JSON.stringify({
+      threadId: input.threadId,
+      mailboxId: state.mailbox_id,
+      subject: projectedState.subject,
+      participantName: projectedState.participant_name,
+      participantAddress: projectedState.participant_address,
+      preview,
+      unread: projectedState.unread === 1,
+      messageCount: projectedState.message_count,
+      status: projectedState.status,
+      agentContentRevision: projectedState.content_revision,
+      agentStateRevision: projectedState.state_revision,
+      projectionSequence: projectedState.projection_sequence,
+      lastActivityAt: projectedState.last_activity_at,
+    });
+
+    db.prepare(
+      `INSERT INTO projection_outbox (id, kind, payload, idempotency_key) VALUES (?, ?, ?, ?)
+       ON CONFLICT(idempotency_key) DO NOTHING`,
+    ).run(
+      crypto.randomUUID(),
+      "thread",
+      threadProjectionPayload,
+      `thread-proj:${input.threadId}:${projectedState.projection_sequence}`,
+    );
+
+    db.prepare(
+      `INSERT INTO projection_outbox (id, kind, payload, idempotency_key) VALUES (?, ?, ?, ?)
+       ON CONFLICT(idempotency_key) DO NOTHING`,
+    ).run(
+      crypto.randomUUID(),
+      "audit",
+      JSON.stringify({
+        actorSubject: input.actor.subject,
+        actorEmail: input.actor.email,
+        action,
+        mailboxId: state.mailbox_id,
+        threadId: input.threadId,
+        canonicalMessageId: null,
+        idempotencyKey: `${action}:${input.threadId}:${projectedState.projection_sequence}`,
+        metadata: JSON.stringify({ priorStatus: state.status, newStatus: input.target }),
+        occurredAt: input.now,
+      }),
+      `${action}:${input.threadId}:${projectedState.projection_sequence}`,
+    );
+
+    return { changed: true };
+  }
+
+  it("resolves an active thread, bumps state_revision and projection_sequence, and enqueues projections", () => {
+    const db = makeDb();
+    insertThreadState(db);
+
+    const result = transitionStatusSql(db, {
+      threadId: "t1",
+      target: "resolved",
+      expectedStateRevision: 5,
+      actor: { subject: "admin", email: "admin@example.com" },
+      now: 2000,
+    });
+
+    expect(result.changed).toBe(true);
+    const state = selectState(db);
+    expect(state.status).toBe("resolved");
+    expect(state.unread).toBe(0);
+    expect(state.state_revision).toBe(6);
+    expect(state.projection_sequence).toBe(8);
+    expect(state.content_revision).toBe(2);
+    expect(state.message_count).toBe(2);
+
+    const outbox = db
+      .prepare("SELECT kind, idempotency_key FROM projection_outbox ORDER BY kind")
+      .all() as { kind: string; idempotency_key: string }[];
+    expect(outbox).toHaveLength(2);
+    expect(outbox[0].kind).toBe("audit");
+    expect(outbox[0].idempotency_key).toBe("thread.resolved:t1:8");
+    expect(outbox[1].kind).toBe("thread");
+    expect(outbox[1].idempotency_key).toBe("thread-proj:t1:8");
+
+    const auditPayload = db
+      .prepare("SELECT payload FROM projection_outbox WHERE kind = 'audit'")
+      .get() as { payload: string };
+    const audit = JSON.parse(auditPayload.payload);
+    expect(audit.action).toBe("thread.resolved");
+    expect(audit.actorSubject).toBe("admin");
+    expect(audit.metadata).toContain("resolved");
+  });
+
+  it("reopens a resolved thread, marks unread, and enqueues a thread.reopened audit", () => {
+    const db = makeDb();
+    insertThreadState(db, { status: "resolved", unread: 0 });
+
+    const result = transitionStatusSql(db, {
+      threadId: "t1",
+      target: "active",
+      expectedStateRevision: 5,
+      actor: { subject: "admin", email: "admin@example.com" },
+      now: 2000,
+    });
+
+    expect(result.changed).toBe(true);
+    const state = selectState(db);
+    expect(state.status).toBe("active");
+    expect(state.unread).toBe(1);
+    expect(state.state_revision).toBe(6);
+    expect(state.projection_sequence).toBe(8);
+
+    const audit = db
+      .prepare("SELECT payload FROM projection_outbox WHERE kind = 'audit'")
+      .get() as { payload: string };
+    expect(JSON.parse(audit.payload).action).toBe("thread.reopened");
+  });
+
+  it("is idempotent when the thread already has the target status", () => {
+    const db = makeDb();
+    insertThreadState(db);
+
+    const first = transitionStatusSql(db, {
+      threadId: "t1",
+      target: "resolved",
+      expectedStateRevision: 5,
+      actor: { subject: "admin", email: "admin@example.com" },
+      now: 2000,
+    });
+    expect(first.changed).toBe(true);
+
+    const second = transitionStatusSql(db, {
+      threadId: "t1",
+      target: "resolved",
+      expectedStateRevision: 6,
+      actor: { subject: "admin", email: "admin@example.com" },
+      now: 2000,
+    });
+    expect(second.changed).toBe(false);
+
+    const state = selectState(db);
+    expect(state.state_revision).toBe(6);
+    expect(state.projection_sequence).toBe(8);
+  });
+
+  it("rejects a transition when the provided state revision is stale", () => {
+    const db = makeDb();
+    insertThreadState(db);
+
+    const result = transitionStatusSql(db, {
+      threadId: "t1",
+      target: "resolved",
+      expectedStateRevision: 4,
+      actor: { subject: "admin", email: "admin@example.com" },
+      now: 2000,
+    });
+
+    expect(result.changed).toBe(false);
+    expect(result.reason).toBe("Thread state changed; reload and try again");
+    const state = selectState(db);
+    expect(state.status).toBe("active");
+    expect(state.state_revision).toBe(5);
+  });
+
+  it("rejects transitions for migrating and tombstoned threads", () => {
+    const db = makeDb();
+    insertThreadState(db, { status: "migrating" });
+
+    const migrating = transitionStatusSql(db, {
+      threadId: "t1",
+      target: "resolved",
+      expectedStateRevision: 5,
+      actor: { subject: "admin", email: "admin@example.com" },
+      now: 2000,
+    });
+    expect(migrating.changed).toBe(false);
+    expect(migrating.reason).toBe("Thread status cannot be changed");
+
+    insertThreadState(db, { threadId: "t2", status: "tombstoned" });
+    const tombstoned = transitionStatusSql(db, {
+      threadId: "t2",
+      target: "active",
+      expectedStateRevision: 5,
+      actor: { subject: "admin", email: "admin@example.com" },
+      now: 2000,
+    });
+    expect(tombstoned.changed).toBe(false);
+    expect(tombstoned.reason).toBe("Thread status cannot be changed");
+  });
+
+  it("reopens a resolved thread atomically on canonical inbound commit and emits one audit", () => {
+    const db = makeDb();
+    insertThreadState(db, { status: "resolved", unread: 0 });
+
+    // Insert one canonical inbound message so the reopen can reference it.
+    db.prepare(
+      `INSERT INTO messages (
+         id, thread_seq, direction, provider_message_id, rfc_message_id,
+         in_reply_to, sender_identity, reply_to, subject, plain_text, html,
+         object_key, dedupe_key, occurred_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      "m1",
+      1,
+      "inbound",
+      "<msg@x>",
+      "<msg@x>",
+      null,
+      "casey@example.net",
+      null,
+      "Subject",
+      "Body",
+      null,
+      "obj",
+      "dedupe",
+      2000,
+    );
+
+    // Mirror ingestCanonicalInbound's UPDATE: reopen resolved thread and bump
+    // state_revision only when transitioning from resolved.
+    db.prepare(
+      `UPDATE thread_state SET
+         message_count = message_count + 1,
+         content_revision = content_revision + 1,
+         projection_sequence = projection_sequence + 1,
+         unread = 1,
+         status = CASE WHEN status = 'resolved' THEN 'active' ELSE status END,
+         state_revision = CASE WHEN status = 'resolved' THEN state_revision + 1 ELSE state_revision END,
+         last_activity_at = ?
+       WHERE thread_id = ?`,
+    ).run(2000, "t1");
+
+    const state = selectState(db);
+    expect(state.status).toBe("active");
+    expect(state.unread).toBe(1);
+    expect(state.state_revision).toBe(6);
+    expect(state.projection_sequence).toBe(8);
+    expect(state.content_revision).toBe(3);
+    expect(state.message_count).toBe(3);
+
+    // Emit the auto-reopen audit projection exactly once.
+    db.prepare(
+      `INSERT INTO projection_outbox (id, kind, payload, idempotency_key) VALUES (?, ?, ?, ?)
+       ON CONFLICT(idempotency_key) DO NOTHING`,
+    ).run(
+      crypto.randomUUID(),
+      "audit",
+      JSON.stringify({
+        actorSubject: "system",
+        actorEmail: "system@localhost",
+        action: "thread.reopened",
+        mailboxId: "support",
+        threadId: "t1",
+        canonicalMessageId: "m1",
+        idempotencyKey: "thread.reopened:t1:8",
+        metadata: JSON.stringify({ reason: "inbound_auto_reopen" }),
+        occurredAt: 2000,
+      }),
+      "thread.reopened:t1:8",
+    );
+
+    // A duplicate retry of the same projection sequence must not create a
+    // second audit row.
+    db.prepare(
+      `INSERT INTO projection_outbox (id, kind, payload, idempotency_key) VALUES (?, ?, ?, ?)
+       ON CONFLICT(idempotency_key) DO NOTHING`,
+    ).run(
+      crypto.randomUUID(),
+      "audit",
+      JSON.stringify({ reason: "duplicate" }),
+      "thread.reopened:t1:8",
+    );
+
+    const audits = db
+      .prepare("SELECT COUNT(*) AS c FROM projection_outbox WHERE kind = 'audit'")
+      .get() as { c: number };
+    expect(audits.c).toBe(1);
+
+    const audit = db
+      .prepare("SELECT payload FROM projection_outbox WHERE kind = 'audit'")
+      .get() as { payload: string };
+    expect(JSON.parse(audit.payload).action).toBe("thread.reopened");
+    expect(JSON.parse(audit.payload).canonicalMessageId).toBe("m1");
   });
 });

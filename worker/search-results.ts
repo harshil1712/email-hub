@@ -22,6 +22,7 @@ export interface ThreadSearchResult {
   preview: string;
   snippet: string;
   messageCount: number;
+  status: "active" | "resolved" | "migrating" | "tombstoned";
   updatedAt: string;
 }
 

@@ -16,7 +16,9 @@ import type {
   ReplyInput,
   SearchResponse,
   SendIntentResult,
+  ThreadCounts,
   ThreadDetail,
+  ThreadStatusResponse,
   ThreadSummary,
 } from "./api";
 import type {
@@ -132,6 +134,7 @@ export class EmailHubClient {
   async listThreads(filters?: {
     mailbox?: string;
     productDomain?: string;
+    view?: "inbox" | "sent" | "resolved";
     cursor?: string;
     limit?: number;
   }): Promise<ThreadSummary[]> {
@@ -139,8 +142,25 @@ export class EmailHubClient {
       query: {
         mailbox: filters?.mailbox,
         productDomain: filters?.productDomain,
+        view: filters?.view,
         cursor: filters?.cursor,
         limit: filters?.limit,
+      },
+    });
+  }
+
+  /**
+   * Returns the scoped thread counts for Inbox, Sent, and Resolved. Sent
+   * intentionally overlaps with the other two views.
+   */
+  async getThreadCounts(filters?: {
+    mailbox?: string;
+    productDomain?: string;
+  }): Promise<ThreadCounts> {
+    return this.request("GET", "/api/threads/counts", {
+      query: {
+        mailbox: filters?.mailbox,
+        productDomain: filters?.productDomain,
       },
     });
   }
@@ -149,6 +169,7 @@ export class EmailHubClient {
     q?: string;
     mailbox?: string;
     productDomain?: string;
+    view?: "inbox" | "sent" | "resolved";
     cursor?: string;
     limit?: number;
   }): Promise<SearchResponse> {
@@ -157,6 +178,7 @@ export class EmailHubClient {
         q: input?.q,
         mailbox: input?.mailbox,
         productDomain: input?.productDomain,
+        view: input?.view,
         cursor: input?.cursor,
         limit: input?.limit,
       },
@@ -181,6 +203,20 @@ export class EmailHubClient {
   async markRead(threadId: string, read: boolean): Promise<{ stateRevision: number; contentRevision: number }> {
     return this.request("POST", `/api/threads/${encodeURIComponent(threadId)}/read`, {
       body: { read },
+    });
+  }
+
+  /** Resolves (archives/closes) an active thread. */
+  async resolveThread(threadId: string, stateRevision: number): Promise<ThreadStatusResponse> {
+    return this.request("POST", `/api/threads/${encodeURIComponent(threadId)}/resolve`, {
+      body: { stateRevision },
+    });
+  }
+
+  /** Reopens a resolved thread back to active. */
+  async reopenThread(threadId: string, stateRevision: number): Promise<ThreadStatusResponse> {
+    return this.request("POST", `/api/threads/${encodeURIComponent(threadId)}/reopen`, {
+      body: { stateRevision },
     });
   }
 

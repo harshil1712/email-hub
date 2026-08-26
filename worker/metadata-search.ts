@@ -78,7 +78,9 @@ export const metadataSearchColumns = {
   participantName: threads.participantName,
   participantAddress: threads.participantAddress,
   preview: threads.preview,
+  unread: threads.unread,
   messageCount: threads.messageCount,
+  status: threads.status,
   updatedAt: threads.updatedAt,
 } as const;
 

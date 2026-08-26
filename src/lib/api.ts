@@ -26,7 +26,24 @@ export interface ThreadSummary {
   preview: string;
   unread: boolean;
   messageCount: number;
+  status: "active" | "resolved" | "migrating" | "tombstoned";
   updatedAt: string;
+}
+
+/** Scoped thread counts for the three list views. Sent overlaps by design. */
+export interface ThreadCounts {
+  inbox: number;
+  sent: number;
+  resolved: number;
+}
+
+/** Result of a manual resolve/reopen action. */
+export interface ThreadStatusResponse {
+  threadId: string;
+  status: "active" | "resolved";
+  stateRevision: number;
+  contentRevision: number;
+  projectionSequence: number;
 }
 
 export interface AttachmentView {
@@ -141,6 +158,7 @@ export interface SearchResult {
   preview: string;
   snippet: string;
   messageCount: number;
+  status: "active" | "resolved" | "migrating" | "tombstoned";
   updatedAt: string;
 }
 

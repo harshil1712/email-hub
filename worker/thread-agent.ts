@@ -164,6 +164,7 @@ export interface ThreadDetailResult {
   participantAddress: string;
   preview: string;
   unread: boolean;
+  status: "active" | "resolved" | "migrating" | "tombstoned";
   messageCount: number;
   contentRevision: number;
   stateRevision: number;
@@ -256,6 +257,7 @@ export class ThreadAgent extends Agent<Env> {
     subject: string;
     participant_name: string | null;
     participant_address: string;
+    status: string;
     unread: number;
     content_revision: number;
     state_revision: number;
@@ -655,7 +657,7 @@ export class ThreadAgent extends Agent<Env> {
       preview: this.threadPreview(),
       unread: state.unread === 1,
       messageCount: state.message_count,
-      status: "active",
+      status: state.status as ThreadProjectionPayload["status"],
       agentContentRevision: state.content_revision,
       agentStateRevision: state.state_revision,
       projectionSequence: state.projection_sequence,
@@ -1232,12 +1234,15 @@ export class ThreadAgent extends Agent<Env> {
       this.insertReferences(message.id, input.references);
       this.insertAttachmentMetadata(message.id, attachmentPlans, input.mailboxId, dedupeHash);
 
+      const priorState = this.getThreadState();
       this.ctx.storage.sql.exec(
         `UPDATE thread_state SET
            message_count = message_count + 1,
            content_revision = content_revision + 1,
            projection_sequence = projection_sequence + 1,
            unread = 1,
+           status = CASE WHEN status = 'resolved' THEN 'active' ELSE status END,
+           state_revision = CASE WHEN status = 'resolved' THEN state_revision + 1 ELSE state_revision END,
            last_activity_at = ?
          WHERE thread_id = ?`,
         input.occurredAt,
@@ -1250,6 +1255,26 @@ export class ThreadAgent extends Agent<Env> {
         `thread-proj:${this.name}:${finalState?.projection_sequence}`,
         JSON.stringify(this.threadProjectionPayload()),
       );
+
+      // Auto-reopen a resolved thread on the first successful (non-duplicate)
+      // canonical inbound commit. Duplicate deliveries exit before this point.
+      if (priorState && priorState.status === "resolved") {
+        this.insertProjectionOutbox(
+          PROJECTION_KIND_AUDIT,
+          `audit:${priorState.mailbox_id}:thread.reopened:${finalState?.projection_sequence}`,
+          JSON.stringify({
+            actorSubject: "system",
+            actorEmail: "system@localhost",
+            action: "thread.reopened",
+            mailboxId: priorState.mailbox_id,
+            threadId: this.name,
+            canonicalMessageId: message.id,
+            idempotencyKey: `thread.reopened:${this.name}:${finalState?.projection_sequence}`,
+            metadata: JSON.stringify({ reason: "inbound_auto_reopen" }),
+            occurredAt: input.occurredAt,
+          } satisfies AuditProjectionPayload),
+        );
+      }
       // Only the canonical message's own Message-ID is a route we own. References
       // are untrusted lookup hints and are never projected as owned routes.
       if (input.providerMessageId) {
@@ -3450,6 +3475,7 @@ export class ThreadAgent extends Agent<Env> {
       participantAddress: state.participant_address,
       preview: this.threadPreview(),
       unread: state.unread === 1,
+      status: state.status as ThreadDetailResult["status"],
       messageCount: state.message_count,
       contentRevision: state.content_revision,
       stateRevision: state.state_revision,
@@ -3647,6 +3673,134 @@ export class ThreadAgent extends Agent<Env> {
       stateRevision: finalState?.state_revision ?? 0,
       contentRevision: finalState?.content_revision ?? 0,
     };
+  }
+
+  // ---- Resolve / reopen -----------------------------------------------------------
+
+  /**
+   * Revision-guarded active <-> resolved transition. Only "active" and
+   * "resolved" threads may be moved; "migrating" or "tombstoned" threads are
+   * immutable from the API. A stale `stateRevision` returns a concise conflict
+   * so the UI can reload and confirm. The status change, state revision bump,
+   * projection sequence bump, thread projection outbox, and audit outbox commit
+   * atomically in one SQLite transaction.
+   */
+  private async transitionStatus(input: {
+    target: "active" | "resolved";
+    stateRevision: number;
+    actor: { subject: string; email: string };
+  }): Promise<{
+    threadId: string;
+    status: "active" | "resolved";
+    stateRevision: number;
+    contentRevision: number;
+    projectionSequence: number;
+  }> {
+    this.ensureSchema();
+    const state = this.getThreadState();
+    if (!state) throw new Error("Thread not found");
+    if (state.status !== "active" && state.status !== "resolved") {
+      throw new Error("Thread status cannot be changed");
+    }
+    if (input.stateRevision !== state.state_revision) {
+      throw new Error("Thread state changed; reload and try again");
+    }
+    if (state.status === input.target) {
+      return {
+        threadId: this.name,
+        status: input.target,
+        stateRevision: state.state_revision,
+        contentRevision: state.content_revision,
+        projectionSequence: state.projection_sequence,
+      };
+    }
+
+    const action = input.target === "active" ? "thread.reopened" : "thread.resolved";
+    const now = Math.floor(Date.now() / 1000);
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec(
+        `UPDATE thread_state SET
+           status = ?,
+           unread = ?,
+           state_revision = state_revision + 1,
+           projection_sequence = projection_sequence + 1
+         WHERE thread_id = ?`,
+        input.target,
+        input.target === "active" ? 1 : 0,
+        this.name,
+      );
+      const projectedState = this.getThreadState();
+      this.insertProjectionOutbox(
+        PROJECTION_KIND_THREAD,
+        `thread-proj:${this.name}:${projectedState?.projection_sequence}`,
+        JSON.stringify(this.threadProjectionPayload()),
+      );
+      this.insertProjectionOutbox(
+        PROJECTION_KIND_AUDIT,
+        `audit:${state.mailbox_id}:${action}:${projectedState?.projection_sequence}`,
+        JSON.stringify({
+          actorSubject: input.actor.subject,
+          actorEmail: input.actor.email,
+          action,
+          mailboxId: state.mailbox_id,
+          threadId: this.name,
+          canonicalMessageId: null,
+          idempotencyKey: `${action}:${this.name}:${projectedState?.projection_sequence}`,
+          metadata: JSON.stringify({ priorStatus: state.status, newStatus: input.target }),
+          occurredAt: now,
+        } satisfies AuditProjectionPayload),
+      );
+    });
+    await this.flushProjections();
+
+    const finalState = this.getThreadState();
+    return {
+      threadId: this.name,
+      status: input.target,
+      stateRevision: finalState?.state_revision ?? state.state_revision,
+      contentRevision: finalState?.content_revision ?? state.content_revision,
+      projectionSequence: finalState?.projection_sequence ?? state.projection_sequence,
+    };
+  }
+
+  @callable()
+  async resolveThread(input: {
+    stateRevision: number;
+    actor: { subject: string; email: string };
+  }): Promise<{
+    threadId: string;
+    status: "resolved";
+    stateRevision: number;
+    contentRevision: number;
+    projectionSequence: number;
+  }> {
+    return this.transitionStatus({ target: "resolved", ...input }) as Promise<{
+      threadId: string;
+      status: "resolved";
+      stateRevision: number;
+      contentRevision: number;
+      projectionSequence: number;
+    }>;
+  }
+
+  @callable()
+  async reopenThread(input: {
+    stateRevision: number;
+    actor: { subject: string; email: string };
+  }): Promise<{
+    threadId: string;
+    status: "active";
+    stateRevision: number;
+    contentRevision: number;
+    projectionSequence: number;
+  }> {
+    return this.transitionStatus({ target: "active", ...input }) as Promise<{
+      threadId: string;
+      status: "active";
+      stateRevision: number;
+      contentRevision: number;
+      projectionSequence: number;
+    }>;
   }
 
   // ---- AI draft ---------------------------------------------------------------------

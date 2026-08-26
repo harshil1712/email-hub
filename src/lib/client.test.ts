@@ -41,6 +41,76 @@ describe("EmailHubClient", () => {
     expect(calls[0].init.headers).toMatchObject({ Authorization: "Bearer eh_secret" });
   });
 
+  it("passes the view parameter on listThreads", async () => {
+    let capturedUrl = "";
+    const client = new EmailHubClient({
+      baseUrl: "https://hub.example.com",
+      fetch: mockFetch((url) => {
+        capturedUrl = url;
+        return jsonResponse(200, []);
+      }),
+    });
+    await client.listThreads({ view: "sent" });
+    expect(capturedUrl).toContain("view=sent");
+  });
+
+  it("reads scoped thread counts", async () => {
+    let capturedUrl = "";
+    const client = new EmailHubClient({
+      baseUrl: "https://hub.example.com",
+      fetch: mockFetch((url) => {
+        capturedUrl = url;
+        return jsonResponse(200, { inbox: 3, sent: 2, resolved: 1 });
+      }),
+    });
+    const result = await client.getThreadCounts({ mailbox: "support" });
+    expect(capturedUrl).toBe("https://hub.example.com/api/threads/counts?mailbox=support");
+    expect(result).toEqual({ inbox: 3, sent: 2, resolved: 1 });
+  });
+
+  it("resolves a thread with a state revision guard", async () => {
+    let captured: RequestInit | undefined;
+    const client = new EmailHubClient({
+      baseUrl: "https://hub.example.com",
+      fetch: mockFetch((_url, init) => {
+        captured = init;
+        return jsonResponse(200, { threadId: "t1", status: "resolved", stateRevision: 6, contentRevision: 2, projectionSequence: 9 });
+      }),
+    });
+    const result = await client.resolveThread("t1", 5);
+    expect(result.status).toBe("resolved");
+    expect(result.stateRevision).toBe(6);
+    expect(JSON.parse(String(captured?.body))).toEqual({ stateRevision: 5 });
+  });
+
+  it("reopens a thread with a state revision guard", async () => {
+    let captured: RequestInit | undefined;
+    const client = new EmailHubClient({
+      baseUrl: "https://hub.example.com",
+      fetch: mockFetch((_url, init) => {
+        captured = init;
+        return jsonResponse(200, { threadId: "t1", status: "active", stateRevision: 7, contentRevision: 2, projectionSequence: 10 });
+      }),
+    });
+    const result = await client.reopenThread("t1", 6);
+    expect(result.status).toBe("active");
+    expect(result.stateRevision).toBe(7);
+    expect(JSON.parse(String(captured?.body))).toEqual({ stateRevision: 6 });
+  });
+
+  it("passes the view parameter on searchThreads", async () => {
+    let capturedUrl = "";
+    const client = new EmailHubClient({
+      baseUrl: "https://hub.example.com",
+      fetch: mockFetch((url) => {
+        capturedUrl = url;
+        return jsonResponse(200, { results: [], fullBodyAvailable: false, nextCursor: null });
+      }),
+    });
+    await client.searchThreads({ q: "refund", view: "resolved" });
+    expect(capturedUrl).toContain("view=resolved");
+  });
+
   it("omits null/undefined/empty query params", async () => {
     let url = "";
     const client = new EmailHubClient({

@@ -86,23 +86,56 @@ describe("D1 migration 0005 (Product/Domain + mailbox admin)", () => {
   });
 });
 
-describe("D1 migration 0007 (remove template seed)", () => {
-  const migrationNames = [
-    "0001_initial.sql",
-    "0002_audit_events.sql",
-    "0003_product_domains_routing.sql",
-    "0004_send_intent_recovery.sql",
-    "0005_product_domain_admin.sql",
-    "0006_api_tokens.sql",
-  ];
+describe("D1 migration 0008 (thread status views)", () => {
+  const sql = () => readFileSync(join(migrationsDir, "0008_thread_status_views.sql"), "utf8");
 
-  function databaseBeforeCleanup(): DatabaseSync {
-    const db = new DatabaseSync(":memory:");
-    for (const name of migrationNames) {
-      db.exec(readFileSync(join(migrationsDir, name), "utf8"));
-    }
-    return db;
+  it("adds status listing indexes without dropping columns", () => {
+    const s = sql();
+    expect(s).toMatch(/CREATE INDEX IF NOT EXISTS threads_status_mailbox_updated/);
+    expect(s).toMatch(/CREATE INDEX IF NOT EXISTS threads_status_updated/);
+    expect(s).toMatch(/CREATE INDEX IF NOT EXISTS outbound_routes_thread_created/);
+    expect(s).not.toMatch(/DROP COLUMN/);
+    expect(s).not.toMatch(/ALTER TABLE threads DROP/);
+  });
+
+  it("applies idempotently to an already-migrated schema", () => {
+    const db = databaseBeforeCleanup();
+    db.exec(readFileSync(join(migrationsDir, "0007_remove_template_seed.sql"), "utf8"));
+    db.exec(readFileSync(join(migrationsDir, "0008_thread_status_views.sql"), "utf8"));
+
+    const indexes = db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'threads_status_%'")
+      .all() as { name: string }[];
+    const names = indexes.map((i) => i.name);
+    expect(names).toContain("threads_status_mailbox_updated");
+    expect(names).toContain("threads_status_updated");
+
+    const outboundIndexes = db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'outbound_routes_thread_created'")
+      .all() as { name: string }[];
+    expect(outboundIndexes).toHaveLength(1);
+    db.close();
+  });
+});
+
+const migrationNames = [
+  "0001_initial.sql",
+  "0002_audit_events.sql",
+  "0003_product_domains_routing.sql",
+  "0004_send_intent_recovery.sql",
+  "0005_product_domain_admin.sql",
+  "0006_api_tokens.sql",
+];
+
+function databaseBeforeCleanup(): DatabaseSync {
+  const db = new DatabaseSync(":memory:");
+  for (const name of migrationNames) {
+    db.exec(readFileSync(join(migrationsDir, name), "utf8"));
   }
+  return db;
+}
+
+describe("D1 migration 0007 (remove template seed)", () => {
 
   it("leaves a newly migrated workspace empty", () => {
     const db = databaseBeforeCleanup();

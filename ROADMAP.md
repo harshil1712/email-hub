@@ -16,6 +16,8 @@ delivery-status UI (with domain event-subscription readiness).
 - Human-approved outbound replies and new-message composition
 - Outbound attachment uploads in compose and reply (mailbox-scoped immutable R2 objects, checksum handles included in approved payload hashes, 32-count / 5 MiB bounds)
 - Server-side sanitized inbound HTML rendering (versioned v1 policy, cached in ThreadAgent SQLite, sandboxed iframe)
+- Inbox / Sent / Resolved shared-workspace thread views
+- Revision-guarded resolve/reopen with auto-reopen on non-duplicate inbound mail
 - Responsive desktop and mobile interface
 
 The bullets above describe the current implementation. Legacy D1 message rows
@@ -122,10 +124,13 @@ object, and orphans are surfaced rather than deleted while fresh or uncertain.
 
 ## Inbox Features
 
+- [x] Resolve and reopen threads as a shared-workspace status (`active` / `resolved`), with revision guards and audit.
+- [x] Mark threads read/unread.
+- [x] Auto-reopen resolved threads on the first successful non-duplicate canonical inbound commit.
 - Compose a new email outside an existing thread.
-- Archive, reopen, mark unread, and delete threads.
+- Delete threads using the ARCHITECTURE §22 tombstone workflow (not a single destructive statement).
 - Add labels and mailbox filters.
-- Add pagination and full-text search.
+- Add cursor pagination for thread lists and long threads.
 - Support CC, BCC, and multiple participants.
 - Improve RFC email threading with `References` handling.
 - Show HTML email safely after sanitization. Outbound replies render app-controlled React Email HTML from the immutable approved payload; inbound received HTML is sanitized server-side under versioned v1, cached in ThreadAgent SQLite, served on demand, and rendered opt-in in a sandboxed no-referrer iframe with external resources and images blocked. React Email is never an inbound parser or sanitizer.

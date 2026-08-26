@@ -192,29 +192,36 @@ recording is implemented and tested:
 
 ## P1 — Core inbox actions and pagination
 
-**Outcome.** The inbox supports the full day-to-day read workflow: archive,
+**Outcome.** The inbox supports the full day-to-day read workflow: resolve/
 reopen, mark unread, delete, labels, mailbox filters, cursor pagination for
 both the thread list and long threads, and helpful empty/offline/error states.
+Resolve/reopen provide the shared-workspace thread status used by the Inbox
+and Resolved views; Sent is an activity lens over accepted outbound routes.
 
 **Foundations that already exist.**
 
 - Thread list (`GET /api/threads`) exists with Product/Domain and mailbox
-  filters but is **unpaginated**: it returns every matching thread with no
-  cursor or limit (`worker/index.ts:150-190`). Stable cursor pagination must be
+  filters and supports the `inbox`/`sent`/`resolved` view parameter
+  (`worker/thread-views.ts`). It is still **unpaginated**: it returns every
+  matching thread with no cursor or limit. Stable cursor pagination must be
   added to this route.
 - `/api/search` has a cursor backend (`cursor`/`limit`/`nextCursor`) over
-  metadata results, but the browser does not consume additional search pages;
-  search pagination must be wired into the UI as well.
+  metadata results and respects the same `view` filter, but the browser does not
+  consume additional search pages; search pagination must be wired into the UI
+  as well.
 - Thread read/unread command (`POST /api/threads/:threadId/read`), audited, and
   backed by ThreadAgent state revision.
+- Revision-guarded resolve/reopen commands (`POST /api/threads/:threadId/resolve`
+  and `/reopen`), with auto-reopen of resolved threads on the first successful
+  non-duplicate canonical inbound commit; scoped view counts are served by
+  `GET /api/threads/counts`.
 - Metadata search plus AI Search full-body search over normalized R2 documents,
   with re-authorization on every hit.
 - ThreadAgent `getThreadDetail` already accepts `beforeSeq`/`limit` for message
   paging at the RPC level, and the API bounds detail to 200 messages per call.
-- D1 `threads.status` and `tombstone_thread_id` columns exist in the schema,
-  but archive/delete/tombstone are **architecture designs**
-  (ARCHITECTURE §16/§22), not implemented workflows; the `migration_jobs` table
-  is schema only.
+- D1 `threads.status` supports `active`, `resolved`, `migrating`, and
+  `tombstoned`; `tombstone_thread_id` and `migration_jobs` are schema-only and
+  the delete workflow is not yet implemented.
 - `thread_participants`, `thread_labels`, and assignment are **architecture
   designs** (ARCHITECTURE §6), not current D1 implementation.
 
@@ -228,30 +235,32 @@ both the thread list and long threads, and helpful empty/offline/error states.
 2. **Message-level pagination.** Expose cursor pagination over the API for long
    threads so thread detail is a bounded page, with "load older" navigation and
    no unbounded conversation fetch.
-3. **Archive and reopen.** A thread archive state (distinct from unread) owned
-   by the ThreadAgent state revision, projected to D1, filterable in the thread
-   list, with audit.
-4. **Delete.** Thread deletion implemented as the ARCHITECTURE §22 workflow
+3. **Delete.** Thread deletion implemented as the ARCHITECTURE §22 workflow
    (tombstone in D1, block Agent mutations, remove search documents, delete R2
    objects per policy, clear Agent storage, retain an audit tombstone), exposed
    as a two-step, audited operator/owner action with a grace path rather than a
    single destructive API.
-5. **Labels.** Label definitions and per-thread label application, stored by the
+4. **Labels.** Label definitions and per-thread label application, stored by the
    ThreadAgent and projected to D1 as a bounded global read model; label filters
    in the thread list and search.
-6. **Empty, offline, and error recovery states.** Dedicated empty-inbox,
+5. **Empty, offline, and error recovery states.** Dedicated empty-inbox,
    offline, and failed-request UI states; stale thread data cleared on
    navigation or failed requests (existing rule, applied consistently).
-7. **Unread consistency.** Ensure mark-unread flows through the same audited
-   state-revision path and reflects instantly in the list projection.
+
+**Already implemented in this workstream.**
+
+- Resolve/reopen as the shared-workspace `active`/`resolved` status, with
+  revision-guarded commands, D1 projection, audit, and auto-reopen on the first
+  successful non-duplicate canonical inbound commit.
+- Mark unread via the audited state-revision path.
 
 **Dependencies and constraints.**
 
 - Thread-list and search pagination follow cursor pagination on
   `(last_activity_at, thread_id)`; never offset pagination. The search cursor
   backend already exists and is the model for the thread-list route.
-- Archive/delete/label filters operate entirely on D1 projections; they must not
-  wake ThreadAgents.
+- Delete/label filters operate entirely on D1 projections; they must not wake
+  ThreadAgents. Resolve/reopen and mark-unread already follow this rule.
 - Deletion reuses the merge/split migration workflow designed in ARCHITECTURE
   §16 and never hard-deletes before the retention window.
 
@@ -267,10 +276,12 @@ both the thread list and long threads, and helpful empty/offline/error states.
 - The thread list and search results paginate with stable cursors and bounded
   pages; "load more" works in the browser without losing filter state.
 - A long thread loads as pages; "load older" is stable and cannot skip messages.
-- Archive, reopen, mark unread, delete, and label actions update the list
-  projection without a reload and are audited.
+- Delete and label actions update the list projection without a reload and are
+  audited.
 - Deletion removes threads from normal queries, blocks Agent mutations, and
   retains the minimum audit tombstone; rollback metadata survives verification.
+- Resolve/reopen and mark unread remain audited, projection-consistent, and
+  conflict-safe.
 - Empty, offline, and error states render on desktop and mobile.
 - Tests cover pagination stability, filter correctness, and the delete workflow.
 

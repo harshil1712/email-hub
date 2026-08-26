@@ -136,6 +136,7 @@ deterministically by name from the thread ID. The Agent owns:
 - canonical outbound messages accepted by Email Service
 - recipients, RFC threading references, and attachment metadata
 - thread-local unread and state transitions
+- shared-workspace thread status (`active`/`resolved`) and revision-guarded resolve/reopen transitions
 - human-approved outbound send intents
 - delivery events
 - durable projection and indexing outboxes
@@ -157,8 +158,12 @@ D1 stores information needed across Agents:
 - audit events
 - reconciliation checkpoints and migration state
 
-D1 rows may include bounded subject, participant, preview, count, status, and
-timestamp projections. They do not contain canonical message bodies.
+D1 rows include bounded subject, participant, preview, count, status, and
+timestamp projections. Thread status is a shared-workspace projection of the
+ThreadAgent-owned state (`active` or `resolved`); it is not a per-user folder,
+deletion marker, or tombstone. Sent is a D1 activity lens based on accepted
+`outbound_routes`, not a thread status. Projections do not contain canonical
+message bodies.
 
 ### 4.5 R2
 
@@ -264,7 +269,7 @@ state, and allowed sender identity.
 - normalized subject
 - bounded participant projection
 - bounded latest-message preview
-- unread and lifecycle state
+- shared-workspace unread state and thread status (`active` or `resolved`)
 - canonical message count
 - last activity and creation timestamps
 - Agent content revision and state revision
@@ -272,8 +277,16 @@ state, and allowed sender identity.
 - search-index content revision/status
 - optional tombstone or redirect thread ID
 
+`status` is a shared-workspace state owned by the ThreadAgent. `active` threads
+appear in the Inbox; `resolved` threads appear in the Resolved view. Resolve and
+reopen are revision-guarded, audited actions that commit atomically with the
+Agent state, projection, and audit outboxes. The Sent view is not a status: it is
+a D1 activity lens over non-tombstoned threads that own at least one accepted
+`outbound_routes` row, and it intentionally overlaps Inbox and Resolved.
+
 Queries use cursor pagination on `(last_activity_at, thread_id)`, not offset
-pagination. Mailbox and Product/Domain filters operate entirely on D1.
+pagination. Mailbox and Product/Domain filters operate entirely on D1 and apply to
+all views, counts, and search.
 
 `thread_participants` is a bounded projection of normalized participant
 addresses and display names for cross-thread participant filtering. Future
@@ -313,11 +326,18 @@ unread state, content revision, state revision, projection sequence, message
 count, last activity, and creation time. The Agent verifies that the requested
 mailbox/thread identity matches this immutable row.
 
+Status is `active`, `resolved`, `migrating`, or `tombstoned`. Only `active` and
+`resolved` may transition via the API; `migrating` and `tombstoned` are
+immutable. A successful non-duplicate canonical inbound commit automatically
+reopens a `resolved` thread to `active` and marks it unread, emitting an audit
+projection; duplicate deliveries and outbound sends do not reopen a resolved
+thread.
+
 Content revision changes only when canonical conversation content changes.
-State revision changes for read, status, label, or assignment updates. The
-projection sequence changes for every projected mutation. Draft and send
-staleness checks use content revision, so marking a thread read does not
-invalidate an editor.
+State revision changes for read, status, label, or assignment updates. Resolve
+and reopen use the state revision for lost-update protection. The projection
+sequence changes for every projected mutation. Draft and send staleness checks
+use content revision, so marking a thread read does not invalidate an editor.
 
 ### `messages`
 
@@ -470,11 +490,14 @@ rate limits before expensive parsing or AI work.
 
 ## 10. Reading and updating threads
 
-### Thread list
+### Thread list and views
 
-The API reads cursor-paginated D1 projections. It may filter by Product/Domain,
-mailbox, unread state, status, assignee, and labels without waking
-ThreadAgents.
+The API reads cursor-paginated D1 projections. It filters by Product/Domain,
+mailbox, and view (`inbox`, `sent`, `resolved`) without waking ThreadAgents.
+Inbox is `status = active`; Resolved is `status = resolved`; Sent is any
+non-tombstoned thread with an accepted `outbound_routes` record. Sent overlaps
+Inbox and Resolved by design. Scoped counts for the three views are served from
+D1 projections.
 
 ### Thread detail
 
@@ -483,8 +506,10 @@ ThreadAgent for canonical messages. The Agent returns a bounded page ordered by
 its monotonically assigned message sequence. D1 projections are never used as
 message detail.
 
-Reading a thread has no write side effect. Marking read/unread is a separate
-Agent command that updates thread state and emits a D1 projection.
+Reading a thread has no write side effect. Marking read/unread and resolving or
+reopening a thread are separate Agent commands that update thread state and emit
+D1 projections. Resolve and reopen are guarded by the current state revision and
+commit atomically with the projection and audit outboxes.
 
 ### Optimistic concurrency
 
@@ -493,6 +518,28 @@ canonical message ID. Content-sensitive commands include the content revision
 they were based on. Commands that would send stale work after a new canonical
 message return a conflict and require the UI to reload or explicitly confirm.
 State-only commands use state revision where lost-update protection is needed.
+
+### Inbox, Sent, and Resolved semantics
+
+The browser exposes three first-class list views backed by D1 projections:
+
+- **Inbox** — active (`status = active`) threads.
+- **Resolved** — explicitly resolved (`status = resolved`) threads; this is a
+  shared-workspace status, not a per-user state, deletion/tombstone, or folder.
+- **Sent** — any non-tombstoned thread that has at least one accepted outbound
+  route (`outbound_routes`). It is an activity lens, not a thread status, and it
+  intentionally overlaps Inbox and Resolved.
+
+Product/Domain and mailbox boundaries apply to every view, count, and search.
+The canonical thread detail URL is `/thread/:id?view=...`; the view parameter
+only affects which list the browser returns to and does not change thread
+authorization or canonical state.
+
+A successful non-duplicate canonical inbound commit automatically reopens a
+resolved thread back to active and marks it unread. Duplicate inbound delivery
+and accepted outbound sends do not reopen a resolved thread. The auto-reopen is
+committed in the same Agent SQLite transaction as the message and its projection
+and audit outboxes, so D1 projections remain retry-safe.
 
 ## 11. AI drafting
 
@@ -773,10 +820,10 @@ future MCP server.
 Core resources:
 
 - Product/Domain groups and mailboxes
-- cursor-paginated thread summaries
-- thread details and message pages
-- mark-read/status/label commands
-- ephemeral draft generation
+- cursor-paginated thread summaries (Inbox / Sent / Resolved views)
+- thread details and message pages, with a canonical `view` query parameter
+- mark-read and revision-guarded resolve/reopen commands
+- future label commands
 - approved send-intent submission and status
 - attachment download
 - search
