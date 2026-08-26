@@ -1,0 +1,25 @@
+src/lib/client.test.ts
+  s_2a091813b6c19b::t_b4e5743f18e8c9 44-113
+src/lib/client.ts
+  s_2a091813b6c19b::t_d1e9a44496b609 19,21,137,145,152-167,172,181,209-222
+worker/token-scopes.test.ts
+  s_2a091813b6c19b::t_22787a739e5096 268,279-280
+worker/token-scopes.ts
+  s_2a091813b6c19b::t_4dec2e80b0207d 207,218-219
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.10",
+  "base_commit_sha": "a07a4b805db17232b4df1f17410016c08bcaa3e5",
+  "prompts": {},
+  "sessions": {
+    "s_2a091813b6c19b": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_fc75c0e09ffe30sWEGHyZ5J7QR",
+        "model": "gpt-5.6-sol"
+      },
+      "human_author": "Harshil Agrawal <harshil@cloudflare.com>"
+    }
+  }
+}
