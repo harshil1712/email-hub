@@ -37,12 +37,14 @@
     }
   },
   "dependencies": {
+    "@cloudflare/codemode": "0.5.1",
     "@cloudflare/kumo": "^2.9.1",
-    "@modelcontextprotocol/server": "^2.0.0",
+    "@cloudflare/workers-oauth-provider": "0.10.3",
+    "@modelcontextprotocol/server": "2.0.0",
     "@phosphor-icons/react": "^2.1.10",
     "@react-email/render": "^2.1.0",
     "@tanstack/react-router": "^1.170.19",
-    "agents": "^0.20.1",
+    "agents": "^0.22.0",
     "ai": "^7.0.52",
     "drizzle-orm": "^0.45.2",
     "hono": "^4.13.0",

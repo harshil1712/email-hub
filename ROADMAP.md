@@ -176,15 +176,17 @@ separate per-user tenants and tenant provisioning are out of scope.
 - [x] Add scoped API tokens for automation (high-entropy, SHA-256-hashed in D1, Product/Domain + mailbox boundaries, constant-time verification).
 - [x] Publish a typed API client (dependency-light, shared by the CLI and MCP server).
 - [x] Add a CLI for listing, reading, drafting, and sending email (approval-gated, no non-interactive bypass).
-- [x] Add an MCP server with approval-backed send tools (stateless Streamable HTTP at `/mcp`, `createMcpHandler` + SDK v2, bearer-token auth, scope/boundary-enforced tools).
+- [x] Add an MCP `2026-07-28` server with Cloudflare Code Mode, Access for SaaS OAuth 2.1/PKCE, and approval-backed sending (modern stateless HTTP at `/mcp`, `server/discover`, SDK v2, and strict legacy rejection).
 
 The CLI and MCP server use the existing Hono API rather than implementing separate
-email logic. The MCP server serves the ten tools in the README table; every tool
-reuses the shared typed client through an internal fetch into the Hono app (no
-external self-fetch/service binding). The two-phase approval pattern
-(`email.prepare_reply` → `email.confirm_send`) reuses the canonical ThreadAgent
-send-intent machinery; `email.confirm_send` is destructive and requires explicit
-human confirmation. Prepared approvals expire after 15 minutes.
+email logic. The MCP server exposes one isolated `code` tool with a typed,
+scope-derived Email Hub API and keeps destructive `email.confirm_send` separate
+for explicit human approval. MCP does not accept Email Hub API tokens. The OAuth
+provider authenticates through Access and issues resource-bound grants; host-side
+operations reuse the shared typed client through an internal fetch into Hono
+without forwarding a credential, and Hono rechecks the OAuth scope. The two-phase pattern
+(`codemode.prepareReply()` → `email.confirm_send`) reuses canonical ThreadAgent
+send intents; prepared approvals expire after 15 minutes.
 
 ## Deferred
 

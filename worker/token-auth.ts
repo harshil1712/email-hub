@@ -49,7 +49,7 @@ export function tokenBoundaryIsConsistent(
 /** The verified caller context derived from Access (full scope) or a token. */
 export interface AuthContext {
   identity: AccessIdentity;
-  kind: "access" | "token";
+  kind: "access" | "mcp" | "token";
   scopes: ApiScope[];
   boundary: AuthBoundary;
   /** Epoch-seconds expiry; null for Access identities and non-expiring tokens. */
@@ -65,6 +65,23 @@ export type ApiAuthFailure =
 export type ApiAuthOutcome =
   | { ok: true; auth: AuthContext }
   | { ok: false; status: number; message: string; failure: ApiAuthFailure };
+
+/**
+ * One-shot in-isolate capability used by the MCP host to call the same Hono
+ * business API after the OAuth provider has already authenticated the request.
+ * External requests cannot enter this WeakMap or manufacture the capability.
+ */
+const trustedInternalAuth = new WeakMap<Request, AuthContext>();
+
+export function authorizeTrustedInternalRequest(request: Request, auth: AuthContext): void {
+  trustedInternalAuth.set(request, auth);
+}
+
+function takeTrustedInternalAuth(request: Request): AuthContext | null {
+  const auth = trustedInternalAuth.get(request) ?? null;
+  if (auth) trustedInternalAuth.delete(request);
+  return auth;
+}
 
 /** Encodes raw bytes as unpadded base64url (dependency-free). */
 export function bytesToBase64Url(bytes: Uint8Array): string {
@@ -229,6 +246,9 @@ export async function authenticateApiRequest(
   env: Env,
   verifier?: AccessVerifier,
 ): Promise<ApiAuthOutcome> {
+  const internalAuth = takeTrustedInternalAuth(request);
+  if (internalAuth) return { ok: true, auth: internalAuth };
+
   const accessHeader = request.headers.get("cf-access-jwt-assertion");
   const bearer = extractBearer(request.headers.get("authorization"));
 

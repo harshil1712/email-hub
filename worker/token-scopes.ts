@@ -38,7 +38,7 @@ export function serializeScopes(scopes: ApiScope[]): string {
  * full shared-workspace access, so they implicitly hold every scope.
  */
 export function grantHasScope(
-  grant: { kind: "access" | "token"; scopes: ApiScope[] },
+  grant: { kind: "access" | "mcp" | "token"; scopes: ApiScope[] },
   scope: ApiScope,
 ): boolean {
   if (grant.kind === "access") return true;
@@ -47,7 +47,7 @@ export function grantHasScope(
 
 /** True when the caller requires ANY of the given scopes. */
 export function grantHasAnyScope(
-  grant: { kind: "access" | "token"; scopes: ApiScope[] },
+  grant: { kind: "access" | "mcp" | "token"; scopes: ApiScope[] },
   scopes: readonly ApiScope[],
 ): boolean {
   if (grant.kind === "access") return true;
@@ -183,7 +183,7 @@ export function clampChildExpiry(
  * `clampChildExpiry`).
  */
 export function childGrantIsAllowed(
-  parent: { kind: "access" | "token"; scopes: ApiScope[]; boundary: AuthBoundary },
+  parent: { kind: "access" | "mcp" | "token"; scopes: ApiScope[]; boundary: AuthBoundary },
   childScopes: ApiScope[],
   childRequested: { productDomainId?: string | null; mailboxId?: string | null },
 ): boolean {

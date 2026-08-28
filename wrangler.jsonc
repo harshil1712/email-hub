@@ -3,7 +3,7 @@
   "name": "email-hub",
   "main": "worker/index.ts",
   "compatibility_date": "2026-08-05",
-  "compatibility_flags": ["nodejs_compat"],
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
   "workers_dev": false,
   "preview_urls": false,
   "triggers": {
@@ -11,18 +11,51 @@
   },
   "assets": {
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*", "/health", "/health/*", "/agents/*", "/mcp"]
+    "run_worker_first": [
+      "/api/*",
+      "/health",
+      "/health/*",
+      "/agents/*",
+      "/mcp",
+      "/mcp/*",
+      "/authorize",
+      "/callback",
+      "/oauth/*",
+      "/.well-known/*"
+    ]
   },
   "vars": {
     "AI_MODEL": "@cf/zai-org/glm-5.2",
     "SEND_ENABLED": "false"
   },
   "secrets": {
-    "required": ["EMAIL_SECRET", "AUTH_MODE", "ACCESS_TEAM_DOMAIN", "ACCESS_AUD"]
+    "required": [
+      "EMAIL_SECRET",
+      "AUTH_MODE",
+      "ACCESS_TEAM_DOMAIN",
+      "ACCESS_AUD",
+      "MCP_SERVER_URL",
+      "ACCESS_CLIENT_ID",
+      "ACCESS_CLIENT_SECRET",
+      "ACCESS_TOKEN_URL",
+      "ACCESS_AUTHORIZATION_URL",
+      "ACCESS_JWKS_URL",
+      "COOKIE_ENCRYPTION_KEY"
+    ]
   },
+  "kv_namespaces": [
+    {
+      "binding": "OAUTH_KV"
+    }
+  ],
   "ai": {
     "binding": "AI"
   },
+  "worker_loaders": [
+    {
+      "binding": "LOADER"
+    }
+  ],
   "d1_databases": [
     {
       "binding": "DB",

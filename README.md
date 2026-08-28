@@ -79,10 +79,10 @@ Workers AI uses a remote binding in local development. If Wrangler finds multipl
 EMAIL_SECRET=replace-with-a-long-random-value
 ```
 
-Copy `.env.example` to `.env` and fill in the values. Locally only two
-settings are needed: `EMAIL_SECRET` for signed Agent reply routing and
-`AUTH_MODE=local` to enable the local authentication bypass. `.env` is
-git-ignored and must never be committed.
+Copy `.env.example` to `.env` and fill in the values. For browser/API work,
+locally only `EMAIL_SECRET` and `AUTH_MODE=local` are needed. Local MCP testing
+still requires the Access for SaaS OAuth values because MCP has no local auth
+bypass. `.env` is git-ignored and must never be committed.
 
 ```dotenv
 EMAIL_SECRET=replace-with-a-long-random-value
@@ -210,8 +210,9 @@ curl -X POST https://your-host/api/tokens \
   -d '{"name":"ci","scopes":["threads:read","send:approve"]}'
 ```
 
-The response contains `secret` (shown once). Subsequent CLI/MCP automation uses
-that `eh_...` secret.
+The response contains `secret` (shown once). CLI automation uses that `eh_...`
+secret. MCP does not accept Email Hub API tokens; it uses Cloudflare Access
+OAuth exclusively.
 
 ### CLI
 
@@ -250,41 +251,58 @@ Run the CLI tests with `npm test`; the CLI and shared client are also covered by
 
 ### Model Context Protocol (MCP) server
 
-Email Hub exposes a stateless Streamable-HTTP MCP server at `/mcp` in the same
-Worker, built with `createMcpHandler` from `agents/mcp/server` and the SDK v2
-`@modelcontextprotocol/server`. One fresh server is created per request; there
-is no `McpAgent`/SDK v1. `/mcp` is served before static assets
-(`run_worker_first`).
+Email Hub exposes a modern, stateless Streamable-HTTP MCP server at `/mcp` in
+the same Worker. It uses `createMcpHandler` from `agents/mcp/server`, MCP SDK
+v2, and the MCP `2026-07-28` per-request envelope. There is no `initialize`
+handshake, protocol session, `McpAgent`, or SDK v1 fallback. Legacy 2025-style
+requests are rejected; modern clients start with `server/discover`. `/mcp` is
+served before static assets (`run_worker_first`).
 
-Authentication is **only** via an existing `eh_` bearer token. A missing or
-invalid token is rejected with `401` before any protocol handling; the token is
-never logged or returned. The token's derived actor, scopes, and
-Product/Domain + mailbox boundary control both tool visibility and every tool
-call (the boundary is re-enforced by the Hono API the tools call through).
+MCP authentication and authorization use Cloudflare Access for SaaS through the
+Workers OAuth Provider. A client discovers RFC 9728 protected-resource metadata,
+uses OAuth 2.1 Authorization Code + S256 PKCE, displays the local consent page,
+and redirects the user to Access. Access policy determines who may sign in.
+After the callback verifies the Access ID token's signature, issuer, audience,
+expiry, subject, and email, the Worker issues a resource-bound MCP access token.
+Tokens last one hour and do not receive local refresh tokens, ensuring that a
+new Access policy check occurs regularly instead of allowing a local grant to
+outlive an upstream identity or group-membership revocation.
 
-Tools (registered only when the token holds the required scope):
+MCP does **not** accept `eh_` API tokens or browser Access headers. The OAuth
+provider validates each MCP bearer token before protocol handling. The granted
+OAuth scopes determine the generated Code Mode API; all MCP identities have the
+shared workspace boundary. The OAuth token is never logged, returned by a tool,
+forwarded into Hono, or exposed to generated code. An in-isolate one-shot
+capability carries the already-verified identity to the Hono business API, which
+rechecks scopes and resource ownership without introducing another credential.
+
+The server intentionally exposes a small surface:
 
 | Tool | Scope | Effect |
 | --- | --- | --- |
-| `email.list_product_domains` | `threads:read` | List Product/Domain groups |
-| `email.list_mailboxes` | `threads:read` | List mailboxes (bounded) |
-| `email.list_threads` | `threads:read` | List threads (bounded) |
-| `email.search_threads` | `threads:read` | Search threads (bounded) |
-| `email.read_thread` | `threads:read` | Read a thread's bounded detail |
-| `email.mark_read` | `threads:write` | Mark a thread read |
-| `email.mark_unread` | `threads:write` | Mark a thread unread |
-| `email.draft_reply` | `draft:create` | Ephemeral AI draft (never sent/persisted) |
-| `email.prepare_reply` | `send:approve` | Prepare a reply approval (no send) |
-| `email.confirm_send` | `send:approve` | **Send** a prepared approval (destructive) |
+| `code` | At least one granted OAuth operation scope | Run isolated JavaScript against only the typed operations allowed by the grant |
+| `email.confirm_send` | `send:approve` | **Send** one previously prepared immutable intent (destructive, separate approval step) |
 
-Connect with:
+The `code` tool provides scoped `codemode.*` operations for listing Product/
+Domains, mailboxes and threads; metadata search; bounded thread reads; marking
+read/unread; ephemeral AI drafts; and preparing immutable replies. Code runs in
+a dynamically loaded isolated Worker with no direct credentials or network
+access. Each execution is capped at 20 seconds, 25 Email Hub calls, 16,000
+source characters, and a bounded result. The implementation uses Code Mode's
+lower-level `createCodeTool()` rather than `codeMcpServer()`, because the latter
+currently requires the legacy MCP SDK v1 handler. Cloudflare Code Mode is
+experimental, so its version is pinned and deployment validation is required
+after upgrades.
 
-```bash
-# in an MCP client
-"email-hub": {
-  "type": "http",
-  "url": "https://your-host/mcp",
-  "headers": { "Authorization": "Bearer eh_..." }
+Connect with only the URL; a compatible MCP client discovers and runs the
+Cloudflare Access OAuth flow:
+
+```json
+{
+  "email-hub": {
+    "type": "http",
+    "url": "https://mail.example.com/mcp"
+  }
 }
 ```
 
@@ -295,7 +313,7 @@ one-step MCP send tool; an MCP model can prepare, but only the separate
 
 #### Two-phase send approval
 
-`email.prepare_reply` validates the current revision/latest message,
+`codemode.prepareReply()` validates the current revision/latest message,
 deterministically renders the React Email HTML, hashes and writes the immutable
 exact payload snapshot to R2, creates an `approved` send intent in the
 ThreadAgent's SQLite, and projects/audits it. It returns an approval (intent) id,
@@ -311,9 +329,9 @@ confirmation never duplicates (an `accepted` intent returns the same result; a
 `submitting` intent returns a conflict).
 
 Prepared approvals expire after 15 minutes; an expired approval cannot send and
-is marked failed/cancelled without any Email Service call. `prepare_reply` and
-`confirm_send` audit their actor without persisting body content. AI drafts are
-never persisted; there is no autonomous sending.
+is marked failed/cancelled without any Email Service call. `prepareReply` and
+`email.confirm_send` audit their actor without persisting body content. AI
+drafts are never persisted; there is no autonomous sending.
 
 ## Cloudflare setup
 
@@ -330,9 +348,43 @@ never persisted; there is no autonomous sending.
    sending domain so delivery events reach the Worker's `queue` handler.
 6. Set `EMAIL_SECRET` with `npx wrangler secret put EMAIL_SECRET`.
 7. Set the `AUTH_MODE` secret to `access` with `npx wrangler secret put AUTH_MODE`.
-8. Add a custom domain, protect it with Cloudflare Access, and keep `workers_dev` and preview URLs disabled.
-9. Set the `ACCESS_TEAM_DOMAIN` and `ACCESS_AUD` secrets for the Cloudflare Access application.
-10. Set `SEND_ENABLED` to `true` only after authentication and routing are configured.
+8. Add a custom domain, protect the browser/API routes with Cloudflare Access,
+   and keep `workers_dev` and preview URLs disabled.
+9. Set the `ACCESS_TEAM_DOMAIN` and `ACCESS_AUD` secrets for the browser Access application.
+10. Configure the MCP-specific Access OAuth setup below.
+11. Set `SEND_ENABLED` to `true` only after authentication and routing are configured.
+
+### MCP authentication with Cloudflare Access
+
+Create an **Access for SaaS OIDC application** for the MCP server. Its callback
+URL must be the MCP origin plus `/callback`, for example
+`https://mail.example.com/callback`. Apply the Access policy that identifies the
+workspace users allowed to connect, and include the `openid`, `email`, and
+`profile` claims.
+
+Configure the exact canonical MCP resource and the Access for SaaS values:
+
+```bash
+npx wrangler secret put MCP_SERVER_URL          # https://mail.example.com/mcp
+npx wrangler secret put ACCESS_CLIENT_ID
+npx wrangler secret put ACCESS_CLIENT_SECRET
+npx wrangler secret put ACCESS_TOKEN_URL
+npx wrangler secret put ACCESS_AUTHORIZATION_URL
+npx wrangler secret put ACCESS_JWKS_URL
+openssl rand -hex 32 | npx wrangler secret put COOKIE_ENCRYPTION_KEY
+```
+
+Provision the `OAUTH_KV` namespace declared in `wrangler.jsonc`. It stores OAuth
+clients, hashed tokens/codes, encrypted grant properties, and short-lived signed
+Access state. The provider supports current Client ID Metadata Documents and
+keeps `/oauth/register` only as a compatibility fallback for older clients.
+
+The MCP OAuth routes must reach the Worker without another Access application
+intercepting them: `/mcp`, `/authorize`, `/callback`, `/oauth/*`, and
+`/.well-known/*`. If the browser and MCP share a hostname, add more-specific
+Access bypass policies for only those paths. This does not make email public:
+`/mcp` remains protected by the Worker's OAuth provider and `/authorize`
+redirects approved requests to the Access for SaaS login and policy check.
 
 ### Optional AI Search provisioning
 

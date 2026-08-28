@@ -18,8 +18,11 @@ For a rollback, deploy the prior Worker version. Do not reverse an additive migr
 
 Verify in the target account, rather than from local Wrangler output:
 
-- Cloudflare Access protects only the custom application hostname; `workers_dev` and preview URLs remain disabled.
+- Cloudflare Access protects the browser/API routes on the custom hostname; `workers_dev` and preview URLs remain disabled.
 - `AUTH_MODE=access`, `ACCESS_TEAM_DOMAIN`, `ACCESS_AUD`, and a high-entropy `EMAIL_SECRET` are present as production secrets/configuration.
+- A separate Access for SaaS OIDC application protects MCP identity. Its callback is the exact MCP origin plus `/callback`, its Access policy contains only authorized workspace users, and email/profile claims are enabled.
+- `MCP_SERVER_URL`, all five `ACCESS_CLIENT_*`/`ACCESS_*_URL` OAuth values, and a 32-byte-or-longer `COOKIE_ENCRYPTION_KEY` are configured. The `OAUTH_KV` binding exists in the production account.
+- `/mcp`, `/authorize`, `/callback`, `/oauth/*`, and `/.well-known/*` reach the Worker without a second edge Access login. The Worker's OAuth provider, not an `eh_` API token, protects `/mcp`.
 - Every active mailbox has an exact Email Routing rule and an explicit sender allow-list.
 - Every sending domain is onboarded and has SPF, DKIM, and DMARC checked.
 - The Email Sending binding and the `email-hub-email-events` producer, consumer, and DLQ exist.
@@ -94,7 +97,8 @@ Use real Access, Email Routing, Email Sending, queue subscriptions, D1, R2, and 
 7. Generate more than ten AI drafts in five minutes for one actor/thread; confirm HTTP 429 while normal email operations continue.
 8. Send a controlled inbound burst above the documented mailbox-wide cap; confirm limiting is visible in logs and other mailboxes continue.
 9. Page through more than 100 threads and more than 100 messages in one thread; confirm no gaps/duplicates.
-10. Test desktop and mobile UI, `/health`, `/api/admin/operations-health`, the DLQ alert, and the backup command.
+10. Connect a real MCP client using only `MCP_SERVER_URL`. Verify protected-resource and authorization-server discovery, consent, Access login/policy denial, scope-limited Code Mode operations, one-hour token expiry/re-authorization, Access policy removal, and a separately confirmed send.
+11. Test desktop and mobile UI, `/health`, `/api/admin/operations-health`, the DLQ alert, and the backup command.
 
 Only then set `SEND_ENABLED=true` in production and repeat a low-volume inbound/outbound smoke test.
 
@@ -103,3 +107,5 @@ Only then set `SEND_ENABLED=true` in production and repeat a low-volume inbound/
 - D1 Time Travel: https://developers.cloudflare.com/d1/reference/time-travel/
 - Durable Object SQLite PITR: https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#pitr-point-in-time-recovery-api
 - R2 lifecycle behavior: https://developers.cloudflare.com/r2/buckets/object-lifecycles/
+- MCP Access authorization: https://developers.cloudflare.com/agents/model-context-protocol/protocol/authorization/
+- Secure MCP with Access for SaaS: https://developers.cloudflare.com/cloudflare-one/access-controls/ai-controls/secure-mcp-servers/
