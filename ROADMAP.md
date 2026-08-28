@@ -34,7 +34,7 @@ are retained only for migration and rollback compatibility. See
 - [x] Implement a custom resolver that composes secure signed-reply routing with a mailbox ingress fallback; the ingress Agent performs mailbox-scoped `Message-ID`, `In-Reply-To`, and `References` resolution.
 - [x] Keep generated drafts ephemeral; persist only human-approved outbound send intents, and create an actual outbound message after Email Service accepts the send.
 - [x] Add versioned projection outboxes and reconciliation across R2, Agent SQLite, D1, and Email Service.
-- [x] Implement and validate D1 metadata search plus AI Search over normalized R2 documents.
+- [x] Implement and validate D1 metadata search, with optional AI Search over normalized R2 documents.
 - [x] Add an idempotent, resumable legacy-D1-to-ThreadAgent backfill with verification and rollback compatibility.
 
 Complete when thread Agents own canonical message state, global inbox queries do
@@ -130,7 +130,7 @@ object, and orphans are surfaced rather than deleted while fresh or uncertain.
 - Compose a new email outside an existing thread.
 - Delete threads using the ARCHITECTURE §22 tombstone workflow (not a single destructive statement).
 - Add labels and mailbox filters.
-- Add cursor pagination for thread lists and long threads.
+- [x] Add bounded cursor pagination for thread lists, search results, and long-thread message pages, with browser/CLI continuation controls.
 - Support CC, BCC, and multiple participants.
 - Improve RFC email threading with `References` handling.
 - Show HTML email safely after sanitization. Outbound replies render app-controlled React Email HTML from the immutable approved payload; inbound received HTML is sanitized server-side under versioned v1, cached in ThreadAgent SQLite, served on demand, and rendered opt-in in a sandboxed no-referrer iframe with external resources and images blocked. React Email is never an inbound parser or sanitizer.
@@ -162,6 +162,9 @@ separate per-user tenants and tenant provisioning are out of scope.
 
 ## Observability
 
+- [x] Add separate liveness/readiness probes plus a workspace-wide operations-health endpoint for stale sends, delivery receipts, route repairs, and migration jobs.
+- [x] Add conservative mailbox-wide inbound burst limits and per-actor/thread AI-draft limits without coupling Workers AI to optional AI Search.
+- [x] Add a page-bounded portable thread export, verifier, and production backup/restore/staging runbook. A recorded live staging restore drill remains a launch gate.
 - Import Email Service analytics before the 31-day retention window expires.
 - Add mailbox delivery and response-time metrics.
 - Surface ingestion, AI, and sending failures.

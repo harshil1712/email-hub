@@ -29,15 +29,17 @@ describe("EmailHubClient", () => {
       token: "eh_secret",
       fetch: mockFetch((url, init) => {
         calls.push({ url, init });
-        return jsonResponse(200, [{ id: "mb-1" }]);
+        return jsonResponse(200, { threads: [{ id: "thread-1" }], nextCursor: "cursor-2" });
       }),
     });
 
-    await client.listThreads({ mailbox: "support", productDomain: "support", limit: 5 });
+    const page = await client.listThreads({ mailbox: "support", productDomain: "support", cursor: "cursor-1", limit: 5 });
     expect(calls[0].url).toContain("/api/threads?");
     expect(calls[0].url).toContain("mailbox=support");
     expect(calls[0].url).toContain("productDomain=support");
+    expect(calls[0].url).toContain("cursor=cursor-1");
     expect(calls[0].url).toContain("limit=5");
+    expect(page.nextCursor).toBe("cursor-2");
     expect(calls[0].init.headers).toMatchObject({ Authorization: "Bearer eh_secret" });
   });
 
@@ -47,7 +49,7 @@ describe("EmailHubClient", () => {
       baseUrl: "https://hub.example.com",
       fetch: mockFetch((url) => {
         capturedUrl = url;
-        return jsonResponse(200, []);
+        return jsonResponse(200, { threads: [], nextCursor: null });
       }),
     });
     await client.listThreads({ view: "sent" });

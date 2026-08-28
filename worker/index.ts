@@ -5,7 +5,7 @@ import { drizzle } from "drizzle-orm/d1";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 
-import type { ComposeResult, DeliveryStatusResponse, DraftResponse, MailboxSummary, ProductDomainSummary, SearchResponse, SearchResult, ThreadDetail, ThreadSummary } from "../src/lib/api";
+import type { ComposeResult, DeliveryStatusResponse, DraftResponse, MailboxSummary, ProductDomainSummary, SearchResponse, SearchResult, ThreadDetail, ThreadListResponse, ThreadSummary } from "../src/lib/api";
 import { createAdminRouter } from "./admin";
 import { type AccessIdentity } from "./auth";
 import {
@@ -56,6 +56,7 @@ import {
   type ThreadView,
 } from "./thread-views";
 import { SEND_ERROR_MESSAGES } from "./send-intent";
+import { EXPECTED_D1_MIGRATION_ID } from "./readiness";
 import { ThreadAgent, type ThreadDetailResult, type ThreadDeliveriesResult } from "./thread-agent";
 import {
   buildAttachmentResponseHeaders,
@@ -93,14 +94,70 @@ type AppEnv = {
 
 const app = new Hono<AppEnv>();
 
-app.get("/health", (context) => context.json({ ok: true }));
+/** Process liveness only; does not claim dependencies are ready. */
+app.get("/health/live", (context) =>
+  context.json({ ok: true }, 200, { "Cache-Control": "no-store" }),
+);
+
+/**
+ * Fail-closed production readiness probe. It returns no configuration details
+ * publicly, but verifies required bindings/secrets and the latest D1 migration.
+ */
+app.get("/health", async (context) => {
+  const missing: string[] = [];
+  const env = context.env as Env & Record<string, unknown>;
+  for (const binding of ["DB", "MAIL_OBJECTS", "EmailAgent", "ThreadAgent", "EMAIL_EVENTS", "EMAIL", "AI"] as const) {
+    if (!env[binding]) missing.push(binding);
+  }
+  if (!env.EMAIL_SECRET) missing.push("EMAIL_SECRET");
+  if (env.AUTH_MODE !== "access") missing.push("AUTH_MODE");
+  if (!env.ACCESS_TEAM_DOMAIN) missing.push("ACCESS_TEAM_DOMAIN");
+  if (!env.ACCESS_AUD) missing.push("ACCESS_AUD");
+
+  let migrationReady = false;
+  if (env.DB) {
+    try {
+      const result = await context.env.DB
+        .prepare("SELECT MAX(id) AS latest_id FROM d1_migrations")
+        .first<{ latest_id: number | null }>();
+      migrationReady = (result?.latest_id ?? 0) >= EXPECTED_D1_MIGRATION_ID;
+    } catch (error) {
+      console.error("Readiness D1 check failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  const ok = missing.length === 0 && migrationReady;
+  if (!ok) {
+    console.error("Worker readiness check failed", {
+      missingBindingsOrSecrets: missing,
+      migrationReady,
+      expectedMigrationId: EXPECTED_D1_MIGRATION_ID,
+    });
+  }
+  return context.json(
+    { ok },
+    ok ? 200 : 503,
+    { "Cache-Control": "no-store" },
+  );
+});
 
 // Authenticate every /api/* request: valid Cloudflare Access wins; otherwise a
 // Bearer API token derives actor/scopes/boundary from D1; otherwise fail closed.
 app.use("/api/*", createApiAuthMiddleware());
 
-// Scope enforcement for the admin (config) and token management sub-routers.
-app.use("/api/admin/*", enforceScope("config:manage"));
+// Scope enforcement for admin and token-management sub-routers. The read-only
+// operations probe deliberately accepts `audit:read` so an external monitor
+// never needs configuration-mutation authority.
+app.use("/api/admin/*", async (context, next) => {
+  const requiredScope =
+    context.req.path === "/api/admin/operations-health" ? "audit:read" : "config:manage";
+  if (!grantHasScope(context.get("auth"), requiredScope)) {
+    return context.json({ error: "Insufficient scope" }, 403);
+  }
+  await next();
+});
 app.use("/api/tokens/*", enforceScope("tokens:manage"));
 
 app.route("/api/admin", createAdminRouter());
@@ -158,13 +215,24 @@ app.get("/api/product-domains", async (context) => {
   return context.json(rows satisfies ProductDomainSummary[]);
 });
 
+const threadListSchema = z.object({
+  mailbox: z.string().optional().nullable(),
+  productDomain: z.string().optional().nullable(),
+  view: z.enum(["inbox", "sent", "resolved"]).optional().nullable(),
+  cursor: z.string().optional().nullable(),
+  limit: z.coerce.number().int().min(1).max(50).optional().default(30),
+});
+
 app.get("/api/threads", async (context) => {
+  const parsed = threadListSchema.safeParse(context.req.query());
+  if (!parsed.success) return context.json({ error: "Invalid thread list" }, 400);
   const db = drizzle(context.env.DB);
   const auth = context.get("auth");
   if (!grantHasScope(auth, "threads:read")) return context.json({ error: "Insufficient scope" }, 403);
-  const mailboxId = context.req.query("mailbox");
-  const productDomainId = context.req.query("productDomain");
-  const view = normalizeThreadView(context.req.query("view"));
+  const { mailbox: mailboxId, productDomain: productDomainId, cursor, limit } = parsed.data;
+  const view = normalizeThreadView(parsed.data.view);
+  const parsedCursor = parseSearchCursor(cursor);
+  if (cursor && !parsedCursor) return context.json({ error: "Invalid cursor" }, 400);
 
   const conditions = tokenBoundaryConditions(auth);
   conditions.push(sql`${threads.messageCount} > 0`);
@@ -173,6 +241,11 @@ app.get("/api/threads", async (context) => {
   if (productDomainId) {
     conditions.push(
       sql`${mailboxes.productDomainId} = ${productDomainId}`,
+    );
+  }
+  if (parsedCursor) {
+    conditions.push(
+      sql`(${threads.updatedAt} < ${parsedCursor.updatedAtSeconds} OR (${threads.updatedAt} = ${parsedCursor.updatedAtSeconds} AND ${threads.id} < ${parsedCursor.threadId}))`,
     );
   }
 
@@ -194,12 +267,23 @@ app.get("/api/threads", async (context) => {
     .from(threads)
     .innerJoin(mailboxes, eq(mailboxes.id, threads.mailboxId))
     .where(conditions.length ? and(...conditions) : undefined)
-    .orderBy(desc(threads.updatedAt));
+    .orderBy(desc(threads.updatedAt), desc(threads.id))
+    .limit(limit + 1);
   const rows = await query;
-  const response: ThreadSummary[] = rows.map((row) => ({
+  const hasMore = rows.length > limit;
+  const page = rows.slice(0, limit);
+  const summaries: ThreadSummary[] = page.map((row) => ({
     ...row,
     updatedAt: row.updatedAt.toISOString(),
   }));
+  const last = page[page.length - 1];
+  const response: ThreadListResponse = {
+    threads: summaries,
+    nextCursor:
+      hasMore && last
+        ? formatSearchCursor(Math.floor(last.updatedAt.getTime() / 1000), last.id)
+        : null,
+  };
   return context.json(response);
 });
 
@@ -389,15 +473,21 @@ app.get("/api/threads/:threadId", async (context) => {
   // (getThreadDetail throws "Thread not found" when the Agent has no canonical
   // thread_state yet). Any other Agent/schema error is logged and surfaces as a
   // concise 500 — it must not be swallowed or misattributed to a missing thread.
+  const detailQuery = z.object({
+    beforeSeq: z.coerce.number().int().positive().optional(),
+    limit: z.coerce.number().int().min(1).max(100).optional().default(50),
+  }).safeParse(context.req.query());
+  if (!detailQuery.success) return context.json({ error: "Invalid message cursor" }, 400);
+
   const agent = await getAgentByName<Env, ThreadAgent>(context.env.ThreadAgent, threadId);
   let detail: ThreadDetailResult;
   try {
-    detail = await agent.getThreadDetail({ limit: 200 });
+    detail = await agent.getThreadDetail(detailQuery.data);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (message === "Thread not found") {
       await agent.backfillThread({ mailboxId: thread.mailboxId });
-      detail = await agent.getThreadDetail({ limit: 200 });
+      detail = await agent.getThreadDetail(detailQuery.data);
     } else {
       console.error("Thread detail Agent error", { threadId, error });
       return context.json({ error: "Unable to load thread" }, 500);
@@ -415,6 +505,7 @@ app.get("/api/threads/:threadId", async (context) => {
     updatedAt: new Date(detail.lastActivityAt * 1000).toISOString(),
     messages: detail.messages.map((message) => ({
       id: message.id,
+      threadSeq: message.threadSeq,
       direction: message.direction,
       fromAddress: message.senderIdentity,
       toAddress: message.toAddress,
@@ -435,6 +526,7 @@ app.get("/api/threads/:threadId", async (context) => {
       })),
       htmlKind: message.htmlKind,
     })),
+    nextBeforeSeq: detail.nextBeforeSeq,
   };
   return context.json(response);
 });
@@ -943,7 +1035,10 @@ app.post("/api/threads/:threadId/draft", async (context) => {
 
   try {
     const agent = await getAgentByName<Env, ThreadAgent>(context.env.ThreadAgent, threadId);
-    const result = await agent.createDraft({ basedOnContentRevision: parsed.data.basedOnContentRevision });
+    const result = await agent.createDraft({
+      basedOnContentRevision: parsed.data.basedOnContentRevision,
+      actorSubject: context.get("actor").subject,
+    });
     const response: DraftResponse = {
       draft: result.draft,
       basedOnContentRevision: result.basedOnContentRevision,
@@ -953,6 +1048,9 @@ app.post("/api/threads/:threadId/draft", async (context) => {
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unable to generate a draft";
     if (message.includes("Thread changed")) return context.json({ error: message }, 409);
+    if (message === "AI draft rate limit exceeded") {
+      return context.json({ error: "Too many AI draft requests; try again later" }, 429);
+    }
     console.error("Draft generation failed", { threadId, error });
     return context.json({ error: "Unable to generate a draft" }, 502);
   }

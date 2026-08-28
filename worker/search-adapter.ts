@@ -7,11 +7,27 @@
  * failing the canonical commit.
  */
 
-/** True when an AI Search namespace binding AND an instance id are configured. */
+type OptionalAiSearchEnv = {
+  AI_SEARCH?: AiSearchNamespace;
+  AI_SEARCH_INSTANCE?: string;
+};
+
+function optionalSearchConfig(env: Env): {
+  namespace: AiSearchNamespace | null;
+  instanceName: string | null;
+} {
+  const optional = env as Env & OptionalAiSearchEnv;
+  const instanceName = optional.AI_SEARCH_INSTANCE?.trim() || null;
+  return {
+    namespace: optional.AI_SEARCH ?? null,
+    instanceName,
+  };
+}
+
+/** True only when the optional binding AND an instance name are configured. */
 export function isSearchConfigured(env: Env): boolean {
-  const namespace = (env as { AI_SEARCH?: unknown }).AI_SEARCH;
-  if (!namespace) return false;
-  return Boolean(env.AI_SEARCH_INSTANCE?.trim());
+  const config = optionalSearchConfig(env);
+  return config.namespace !== null && config.instanceName !== null;
 }
 
 /**
@@ -20,8 +36,9 @@ export function isSearchConfigured(env: Env): boolean {
  * provisioning is an explicit operator/dashboard step.
  */
 export function getSearchInstance(env: Env): AiSearchInstance | null {
-  if (!isSearchConfigured(env)) return null;
-  return env.AI_SEARCH.get(env.AI_SEARCH_INSTANCE);
+  const config = optionalSearchConfig(env);
+  if (!config.namespace || !config.instanceName) return null;
+  return config.namespace.get(config.instanceName);
 }
 
 /**

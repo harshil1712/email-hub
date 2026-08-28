@@ -200,25 +200,22 @@ and Resolved views; Sent is an activity lens over accepted outbound routes.
 
 **Foundations that already exist.**
 
-- Thread list (`GET /api/threads`) exists with Product/Domain and mailbox
-  filters and supports the `inbox`/`sent`/`resolved` view parameter
-  (`worker/thread-views.ts`). It is still **unpaginated**: it returns every
-  matching thread with no cursor or limit. Stable cursor pagination must be
-  added to this route.
-- `/api/search` has a cursor backend (`cursor`/`limit`/`nextCursor`) over
-  metadata results and respects the same `view` filter, but the browser does not
-  consume additional search pages; search pagination must be wired into the UI
-  as well.
+- Thread list (`GET /api/threads`) supports Product/Domain, mailbox, and
+  `inbox`/`sent`/`resolved` view filters plus bounded stable cursor pagination
+  on `(last_activity_at, thread_id)`.
+- `/api/search` uses the same bounded cursor model over metadata results. The
+  browser preserves filter state and can append both list and search pages.
 - Thread read/unread command (`POST /api/threads/:threadId/read`), audited, and
   backed by ThreadAgent state revision.
 - Revision-guarded resolve/reopen commands (`POST /api/threads/:threadId/resolve`
   and `/reopen`), with auto-reopen of resolved threads on the first successful
   non-duplicate canonical inbound commit; scoped view counts are served by
   `GET /api/threads/counts`.
-- Metadata search plus AI Search full-body search over normalized R2 documents,
-  with re-authorization on every hit.
-- ThreadAgent `getThreadDetail` already accepts `beforeSeq`/`limit` for message
-  paging at the RPC level, and the API bounds detail to 200 messages per call.
+- Metadata search plus optional AI Search full-body search over normalized R2
+  documents, with re-authorization on every hit.
+- ThreadAgent and `GET /api/threads/:id` expose bounded `beforeSeq`/`limit`
+  message pages. The browser loads the newest page first and prepends older
+  pages without duplicate messages.
 - D1 `threads.status` supports `active`, `resolved`, `migrating`, and
   `tombstoned`; `tombstone_thread_id` and `migration_jobs` are schema-only and
   the delete workflow is not yet implemented.
@@ -227,23 +224,15 @@ and Resolved views; Sent is an activity lens over accepted outbound routes.
 
 **What must be built.**
 
-1. **Thread-list and search pagination.** Add stable cursor pagination to
-   `GET /api/threads` (cursor on `(last_activity_at, thread_id)`, bounded
-   `limit`, `nextCursor`), matching the search cursor model, and wire "load
-   more" in the browser for both the inbox list and search results so neither
-   surface returns unbounded results.
-2. **Message-level pagination.** Expose cursor pagination over the API for long
-   threads so thread detail is a bounded page, with "load older" navigation and
-   no unbounded conversation fetch.
-3. **Delete.** Thread deletion implemented as the ARCHITECTURE §22 workflow
+1. **Delete.** Thread deletion implemented as the ARCHITECTURE §22 workflow
    (tombstone in D1, block Agent mutations, remove search documents, delete R2
    objects per policy, clear Agent storage, retain an audit tombstone), exposed
    as a two-step, audited operator/owner action with a grace path rather than a
    single destructive API.
-4. **Labels.** Label definitions and per-thread label application, stored by the
+2. **Labels.** Label definitions and per-thread label application, stored by the
    ThreadAgent and projected to D1 as a bounded global read model; label filters
    in the thread list and search.
-5. **Empty, offline, and error recovery states.** Dedicated empty-inbox,
+3. **Empty, offline, and error recovery states.** Dedicated empty-inbox,
    offline, and failed-request UI states; stale thread data cleared on
    navigation or failed requests (existing rule, applied consistently).
 
@@ -253,6 +242,10 @@ and Resolved views; Sent is an activity lens over accepted outbound routes.
   revision-guarded commands, D1 projection, audit, and auto-reopen on the first
   successful non-duplicate canonical inbound commit.
 - Mark unread via the audited state-revision path.
+- Stable bounded cursor pagination for thread lists and metadata search, with
+  browser and CLI continuation controls.
+- Bounded long-thread message pages with browser “load older” support and
+  monotonic `threadSeq` cursors.
 
 **Dependencies and constraints.**
 
@@ -712,6 +705,13 @@ and receive alerting on the failure classes ARCHITECTURE §21 defines.
   token counts, and non-content error categories.
 - Delivery-event receipts and reconciliation checkpoints provide measurable
   lag signals.
+- Public liveness/readiness probes and the workspace-wide
+  `/api/admin/operations-health` surface detect stale send intents, delivery
+  receipts, route repairs, and migration jobs. External monitor/DLQ alert
+  configuration remains a deployment gate in `PRODUCTION_RUNBOOK.md`.
+- The CLI provides page-bounded portable thread exports with a structural
+  verifier; D1/Agent PITR, R2 mirroring, and a recorded staging restore drill
+  remain operational launch gates.
 
 **What must be built.**
 
@@ -767,7 +767,9 @@ all bounded to canonical content.
 **Foundations that already exist.**
 
 - Ephemeral one-shot reply drafting through `generateText()` with bounded
-  canonical context and a clear untrusted-data boundary.
+  canonical context and a clear untrusted-data boundary. Context is capped by
+  message count, per-message characters, and total characters; each actor/thread
+  is limited to ten draft attempts per five-minute fixed window.
 - ThreadAgent SQLite schema tables exist and are versioned for
   `thread_summaries` (keyed by covered content revision) and `ai_runs`.
   `ai_runs` is already populated with non-content run metadata; `thread_summaries`
@@ -847,8 +849,10 @@ credentials, which is deliberately out of scope today.
 4. **Per-sending-domain Queues subscription to `email-hub-email-events`** —
    subscribe and select all six event types for each enabled sending domain
    (P0 delivery-status workstream).
-5. **AI Search instance creation** — create the `email-hub-messages` instance
-   once; the Worker uploads documents but never creates the instance.
+5. **Optional AI Search instance creation** — only when full-body hybrid search
+   is desired, add the binding/instance variable and create the
+   `email-hub-messages` instance. Metadata search and AI reply drafting do not
+   depend on it.
 6. **Cloudflare Access** — protect the custom domain, set `AUTH_MODE`/`ACCESS_*`
    secrets, keep `workers_dev` and preview URLs disabled.
 7. **Email Service analytics** — export/import within Cloudflare's 31-day

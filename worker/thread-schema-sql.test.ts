@@ -68,6 +68,39 @@ describe("ThreadAgent SQL binding and ordering (runtime)", () => {
     expect(row.html).toBeNull();
   });
 
+  it("pages canonical messages newest-first without gaps or duplicates", () => {
+    const db = makeDb();
+    const insert = db.prepare(
+      `INSERT INTO messages (
+         id, thread_seq, direction, subject, plain_text, dedupe_key, occurred_at
+       ) VALUES (?, ?, 'inbound', 'Subject', 'Body', ?, ?)`,
+    );
+    for (let seq = 1; seq <= 5; seq++) insert.run(`m${seq}`, seq, `d${seq}`, seq);
+
+    const readPage = (beforeSeq: number | null, limit: number) => {
+      const rows = db.prepare(
+        `SELECT thread_seq FROM messages
+         WHERE (? IS NULL OR thread_seq < ?)
+         ORDER BY thread_seq DESC LIMIT ?`,
+      ).all(beforeSeq, beforeSeq, limit + 1) as { thread_seq: number }[];
+      const hasMore = rows.length > limit;
+      const page = rows.slice(0, limit);
+      return {
+        seqs: page.map((row) => row.thread_seq).reverse(),
+        nextBeforeSeq: hasMore ? page[page.length - 1].thread_seq : null,
+      };
+    };
+
+    const newest = readPage(null, 2);
+    const middle = readPage(newest.nextBeforeSeq, 2);
+    const oldest = readPage(middle.nextBeforeSeq, 2);
+    expect(newest).toEqual({ seqs: [4, 5], nextBeforeSeq: 4 });
+    expect(middle).toEqual({ seqs: [2, 3], nextBeforeSeq: 2 });
+    expect(oldest).toEqual({ seqs: [1], nextBeforeSeq: null });
+    expect([...oldest.seqs, ...middle.seqs, ...newest.seqs]).toEqual([1, 2, 3, 4, 5]);
+    db.close();
+  });
+
   it("monotonic thread upsert applies only strictly newer projection sequences", () => {
     const db = makeDb();
     db.exec(

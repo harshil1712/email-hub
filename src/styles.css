@@ -131,6 +131,8 @@ button { color: inherit; }
 .search-wrap > svg { position: absolute; z-index: 1; left: 12px; color: #85857e; pointer-events: none; }
 .search-wrap input { width: 100%; padding-left: 36px !important; background: #fffef9 !important; }
 .thread-list { flex: 1; overflow-y: auto; }
+.load-more-row { display: flex; justify-content: center; padding: 14px 16px; }
+.load-older-row { padding-top: 0; }
 .thread-row {
   position: relative;
   display: grid;

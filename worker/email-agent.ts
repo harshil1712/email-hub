@@ -26,7 +26,10 @@ import {
   decideIngressReceiptClaim,
   emailAgentMigrationsToApply,
   INGRESS_CLAIM_LEASE_SECONDS,
+  INGRESS_MAILBOX_RATE_LIMIT,
+  INGRESS_RATE_WINDOW_SECONDS,
 } from "./email-agent-schema";
+import { fixedWindowStart, rateLimitAllows } from "./rate-limit";
 import type { InboundDraft } from "./thread-agent";
 
 interface ReplyRequest {
@@ -44,6 +47,11 @@ interface AddressLike {
   name?: string | undefined;
 }
 
+interface EmailIngressAgentState {
+  ingressWindowStartedAt: number;
+  ingressRequestCount: number;
+}
+
 /**
  * The mailbox ingress Agent. One instance per mailbox id. It is not the
  * canonical conversation store: it preserves raw MIME, claims an idempotent
@@ -51,7 +59,12 @@ interface AddressLike {
  * owning ThreadAgent. The class name stays `EmailAgent` for Durable Object
  * migration compatibility.
  */
-export class EmailAgent extends Agent<Env> {
+export class EmailAgent extends Agent<Env, EmailIngressAgentState> {
+  initialState: EmailIngressAgentState = {
+    ingressWindowStartedAt: 0,
+    ingressRequestCount: 0,
+  };
+
   private readSchemaVersion(): number {
     try {
       return this.ctx.storage.sql
@@ -77,6 +90,26 @@ export class EmailAgent extends Agent<Env> {
 
   override async onStart(): Promise<void> {
     this.ensureSchema();
+  }
+
+  /**
+   * Enforces a conservative mailbox-wide burst cap in built-in Agent state.
+   * This needs no custom schema expansion, so a Worker rollback remains safe.
+   */
+  private inboundRateLimitAllows(nowEpoch: number): boolean {
+    const windowStartedAt = fixedWindowStart(nowEpoch, INGRESS_RATE_WINDOW_SECONDS);
+    const requestCount =
+      this.state.ingressWindowStartedAt === windowStartedAt
+        ? this.state.ingressRequestCount
+        : 0;
+    if (!rateLimitAllows(requestCount, INGRESS_MAILBOX_RATE_LIMIT)) return false;
+    // setState reserves the slot before the first downstream await, including
+    // when many deliveries reach this mailbox concurrently.
+    this.setState({
+      ingressWindowStartedAt: windowStartedAt,
+      ingressRequestCount: requestCount + 1,
+    });
+    return true;
   }
 
   /**
@@ -323,6 +356,12 @@ export class EmailAgent extends Agent<Env> {
       .limit(1);
     if (!mailbox) {
       email.setReject("Unknown mailbox");
+      return;
+    }
+
+    if (!this.inboundRateLimitAllows(Math.floor(Date.now() / 1000))) {
+      console.warn("Inbound email rate limited", { mailboxId: mailbox.id });
+      email.setReject("Mailbox is receiving mail too quickly; retry later");
       return;
     }
 

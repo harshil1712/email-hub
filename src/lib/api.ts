@@ -30,6 +30,12 @@ export interface ThreadSummary {
   updatedAt: string;
 }
 
+/** Bounded cursor page for Inbox / Sent / Resolved lists. */
+export interface ThreadListResponse {
+  threads: ThreadSummary[];
+  nextCursor: string | null;
+}
+
 /** Scoped thread counts for the three list views. Sent overlaps by design. */
 export interface ThreadCounts {
   inbox: number;
@@ -74,6 +80,8 @@ export interface AttachmentHandle {
 
 export interface MessageView {
   id: string;
+  /** Monotonic thread-local cursor used to load older canonical messages. */
+  threadSeq: number;
   direction: "inbound" | "outbound";
   fromAddress: string;
   toAddress: string;
@@ -97,6 +105,8 @@ export interface ThreadDetail extends ThreadSummary {
   contentRevision: number;
   stateRevision: number;
   messages: MessageView[];
+  /** Pass as `beforeSeq` to load the next older page; null means fully loaded. */
+  nextBeforeSeq: number | null;
 }
 
 export interface DraftResponse {
@@ -248,6 +258,18 @@ export interface AdminDeliveryReadinessResponse {
   manualSetup: true;
   requiredEventTypes: typeof DELIVERY_EVENT_SUFFIXES;
   domains: DeliveryReadinessDomain[];
+}
+
+export interface AdminOperationsHealthResponse {
+  checkedAt: string;
+  staleAfterSeconds: number;
+  staleSendIntents: number;
+  staleDeliveryEvents: number;
+  staleRouteRepairs: number;
+  pendingMigrationJobs: number;
+  lastReconciliationAt: string | null;
+  reconciliationCurrent: boolean;
+  healthy: boolean;
 }
 
 // ---------------------------------------------------------------------------

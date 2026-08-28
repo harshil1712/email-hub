@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { open } from "node:fs/promises";
 import { EmailHubClient } from "../src/lib/client";
 import { promptApproval } from "./approval";
 import { API_SCOPES, type ApiScope } from "../src/lib/token";
@@ -43,14 +44,15 @@ export async function listThreads(
   client: EmailHubClient,
   flags: Record<string, string | undefined>,
 ): Promise<void> {
-  const threads = await client.listThreads({
+  const response = await client.listThreads({
     mailbox: flags["--mailbox"],
     productDomain: flags["--product-domain"],
+    cursor: flags["--cursor"],
     limit: parseIntFlag(flags["--limit"], 50),
   });
   printTable(
     ["ID", "Mailbox", "Subject", "Participant", "Unread", "Messages", "Updated"],
-    threads.map((t) => [
+    response.threads.map((t) => [
       t.id,
       t.mailboxName,
       t.subject,
@@ -60,6 +62,83 @@ export async function listThreads(
       t.updatedAt,
     ]),
   );
+  if (response.nextCursor) console.log(`(more: nextCursor=${response.nextCursor})`);
+}
+
+export async function exportBackup(
+  client: EmailHubClient,
+  outputPath: string,
+): Promise<void> {
+  // Exclusive create prevents accidentally overwriting the only known export.
+  const file = await open(outputPath, "wx", 0o600);
+  let records = 0;
+  const writeRecord = async (record: unknown) => {
+    await file.write(`${JSON.stringify(record)}\n`);
+    records += 1;
+  };
+
+  try {
+    await writeRecord({
+      type: "manifest",
+      format: "email-hub-export-v1",
+      exportedAt: new Date().toISOString(),
+      order: "thread pages are newest to oldest; only attempts with thread-end are complete",
+    });
+    await writeRecord({ type: "product-domains", items: await client.listProductDomains() });
+    await writeRecord({ type: "mailboxes", items: await client.listMailboxes() });
+
+    const threadIds = new Set<string>();
+    for (const view of ["inbox", "resolved"] as const) {
+      let cursor: string | undefined;
+      do {
+        const page = await client.listThreads({ view, cursor, limit: 50 });
+        for (const thread of page.threads) threadIds.add(thread.id);
+        cursor = page.nextCursor ?? undefined;
+      } while (cursor);
+    }
+
+    for (const threadId of threadIds) {
+      let completed = false;
+      for (let attempt = 1; attempt <= 2 && !completed; attempt++) {
+        let beforeSeq: number | undefined;
+        let expectedRevision: number | null = null;
+        const attemptId = randomUUID();
+        await writeRecord({ type: "thread-begin", threadId, attemptId, attempt });
+        do {
+          const page = await client.getThread(threadId, { beforeSeq, limit: 100 });
+          expectedRevision ??= page.contentRevision;
+          if (page.contentRevision !== expectedRevision) break;
+          await writeRecord({ type: "thread-page", threadId, attemptId, page });
+          beforeSeq = page.nextBeforeSeq ?? undefined;
+        } while (beforeSeq !== undefined);
+
+        if (beforeSeq === undefined) {
+          const confirmation = await client.getThread(threadId, { limit: 1 });
+          if (confirmation.contentRevision !== expectedRevision) {
+            await writeRecord({ type: "thread-invalidated", threadId, attemptId });
+            continue;
+          }
+          const deliveries = await client.getThreadDeliveries(threadId);
+          await writeRecord({ type: "thread-deliveries", threadId, attemptId, value: deliveries });
+          await writeRecord({
+            type: "thread-end",
+            threadId,
+            attemptId,
+            contentRevision: expectedRevision,
+          });
+          completed = true;
+        } else {
+          await writeRecord({ type: "thread-invalidated", threadId, attemptId });
+        }
+      }
+      if (!completed) throw new Error(`Thread ${threadId} changed during both export attempts`);
+    }
+
+    await file.sync();
+    console.log(`Wrote ${threadIds.size} threads (${records} records) to ${outputPath}`);
+  } finally {
+    await file.close();
+  }
 }
 
 export async function showThread(client: EmailHubClient, threadId: string): Promise<void> {

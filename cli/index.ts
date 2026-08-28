@@ -3,6 +3,7 @@ import { resolveConfig } from "./config";
 import {
   createToken,
   draft,
+  exportBackup,
   listMailboxes,
   listProductDomains,
   listThreads,
@@ -56,6 +57,7 @@ Commands:
   mailboxes list [--product-domain <id>] [--mailbox <id>]
   threads list [--mailbox <id>] [--product-domain <id>] [--limit <n>]
   threads show <threadId>
+  backup --output <path.ndjson>
   search --q <query> [--mailbox <id>] [--product-domain <id>] [--limit <n>]
   mark-read <threadId>
   mark-unread <threadId>
@@ -97,6 +99,11 @@ async function main(argv: string[]): Promise<void> {
         if (id) return showThread(client, id);
       }
       break;
+    }
+    case "backup": {
+      const output = flags["--output"];
+      if (!output) throw new Error("backup requires --output <path.ndjson>");
+      return exportBackup(client, output);
     }
     case "search":
       return search(client, flags);

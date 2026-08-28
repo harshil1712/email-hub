@@ -10,12 +10,13 @@
   "scripts": {
     "dev": "vite",
     "build": "npm run cf-typegen && tsr generate && tsc --noEmit && vite build",
-    "deploy": "wrangler deploy && npm run db:migrate:remote",
+    "deploy": "npm run db:migrate:remote && wrangler deploy",
     "typecheck": "npm run cf-typegen && tsr generate && tsc --noEmit && tsc -p cli/tsconfig.json --noEmit",
     "test": "vitest run --config vitest.config.ts",
     "cf-typegen": "wrangler types",
     "cli": "tsx cli/index.ts",
     "cli:help": "tsx cli/index.ts --help",
+    "backup:verify": "node scripts/verify-backup.mjs",
     "db:migrate:local": "wrangler d1 migrations apply DB --local",
     "db:migrate:remote": "wrangler d1 migrations apply DB --remote"
   },

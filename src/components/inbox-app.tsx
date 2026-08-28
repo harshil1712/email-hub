@@ -18,7 +18,7 @@ import {
 } from "@phosphor-icons/react";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 
-import type { AttachmentHandle, AttachmentView, ComposeInput, ComposeResult, DeliveryStatusResponse, DraftResponse, MailboxSummary, MessageView, ProductDomainSummary, ReplyInput, SearchResponse, SearchResult, SendIntentResult, ThreadCounts, ThreadDetail, ThreadStatusResponse, ThreadSummary } from "../lib/api";
+import type { AttachmentHandle, AttachmentView, ComposeInput, ComposeResult, DeliveryStatusResponse, DraftResponse, MailboxSummary, MessageView, ProductDomainSummary, ReplyInput, SearchResponse, SearchResult, SendIntentResult, ThreadCounts, ThreadDetail, ThreadListResponse, ThreadStatusResponse, ThreadSummary } from "../lib/api";
 import { isThreadView, statusChangeRemovesFromView, THREAD_VIEWS, viewEmptyDescription, viewEmptyTitle, viewPath, viewTitle, type ThreadView } from "../lib/thread-views";
 import { AttachmentComposer, attachmentTotalBytes, formatBytes, selectAttachmentsForUpload, type PendingAttachment } from "./attachment-composer";
 import { DeliveryBadge, DeliveryBreakdown } from "./delivery-status";
@@ -94,7 +94,10 @@ export function InboxApp({ view: viewProp, selectedThreadId }: InboxAppProps) {
   const [productDomains, setProductDomains] = useState<ProductDomainSummary[]>([]);
   const [mailboxes, setMailboxes] = useState<MailboxSummary[]>([]);
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
+  const [threadNextCursor, setThreadNextCursor] = useState<string | null>(null);
   const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
+  const [searchNextCursor, setSearchNextCursor] = useState<string | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [fullBodyAvailable, setFullBodyAvailable] = useState(true);
   const [searching, setSearching] = useState(false);
   const [detail, setDetail] = useState<ThreadDetail | null>(null);
@@ -128,6 +131,13 @@ export function InboxApp({ view: viewProp, selectedThreadId }: InboxAppProps) {
   const [resolving, setResolving] = useState(false);
   const [replyOpen, setReplyOpen] = useState(false);
   const [deliveryDetailsOpen, setDeliveryDetailsOpen] = useState<Record<string, boolean>>({});
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const paginationScopeRef = useRef("");
+  const selectedThreadRef = useRef<string | undefined>(selectedThreadId);
+  const detailRef = useRef<ThreadDetail | null>(detail);
+  paginationScopeRef.current = `${view}|${productDomain}|${query.trim()}`;
+  selectedThreadRef.current = selectedThreadId;
+  detailRef.current = detail;
 
   useEffect(() => {
     let active = true;
@@ -137,16 +147,18 @@ export function InboxApp({ view: viewProp, selectedThreadId }: InboxAppProps) {
     if (productDomain !== "all") countParams.set("productDomain", productDomain);
 
     setLoading(true);
+    setThreadNextCursor(null);
     Promise.all([
       api<ProductDomainSummary[]>("/api/product-domains"),
-      api<ThreadSummary[]>(`/api/threads?${listParams.toString()}`),
+      api<ThreadListResponse>(`/api/threads?${listParams.toString()}`),
       api<MailboxSummary[]>("/api/mailboxes"),
       api<ThreadCounts>(`/api/threads/counts${countParams.toString() ? `?${countParams}` : ""}`),
     ])
-      .then(([productRows, threadRows, mailboxRows, countRows]) => {
+      .then(([productRows, threadPage, mailboxRows, countRows]) => {
         if (!active) return;
         setProductDomains(productRows);
-        setThreads(threadRows);
+        setThreads(threadPage.threads);
+        setThreadNextCursor(threadPage.nextCursor);
         setMailboxes(mailboxRows);
         setCounts(countRows);
         setComposeMailboxId((current) => mailboxRows.some((mailbox) => mailbox.id === current) ? current : mailboxRows[0]?.id || "");
@@ -174,6 +186,7 @@ export function InboxApp({ view: viewProp, selectedThreadId }: InboxAppProps) {
     }
     if (!trimmed) {
       setSearchResults([]);
+      setSearchNextCursor(null);
       setFullBodyAvailable(true);
       setSearching(false);
       return;
@@ -186,6 +199,7 @@ export function InboxApp({ view: viewProp, selectedThreadId }: InboxAppProps) {
         .then((response) => {
           if (!active) return;
           setSearchResults(response.results);
+          setSearchNextCursor(response.nextCursor);
           setFullBodyAvailable(response.fullBodyAvailable);
         })
         .catch((error: Error) => {
@@ -211,6 +225,7 @@ export function InboxApp({ view: viewProp, selectedThreadId }: InboxAppProps) {
   useEffect(() => {
     setQuery("");
     setSearchResults([]);
+    setSearchNextCursor(null);
     setFullBodyAvailable(true);
     setSearching(false);
     setReply("");
@@ -242,7 +257,7 @@ export function InboxApp({ view: viewProp, selectedThreadId }: InboxAppProps) {
     setLoadedHtmlKinds({});
     setRenderedHtml({});
     let active = true;
-    api<ThreadDetail>(`/api/threads/${selectedThreadId}`)
+    api<ThreadDetail>(`/api/threads/${selectedThreadId}?limit=50`)
       .then((thread) => {
         if (!active) return;
         setDetail(thread);
@@ -302,6 +317,75 @@ export function InboxApp({ view: viewProp, selectedThreadId }: InboxAppProps) {
         updatedAt: result.updatedAt,
       }))
     : threads;
+
+  async function loadMoreThreads(): Promise<void> {
+    const cursor = searchingActive ? searchNextCursor : threadNextCursor;
+    if (!cursor || loadingMore) return;
+    setLoadingMore(true);
+    const requestScope = paginationScopeRef.current;
+    try {
+      if (searchingActive) {
+        const params = new URLSearchParams({ q: query.trim(), view, limit: "20", cursor });
+        if (productDomain !== "all") params.set("productDomain", productDomain);
+        const page = await api<SearchResponse>(`/api/search?${params.toString()}`);
+        if (paginationScopeRef.current !== requestScope) return;
+        setSearchResults((current) => {
+          const known = new Set(current.map((item) => item.threadId));
+          return [...current, ...page.results.filter((item) => !known.has(item.threadId))];
+        });
+        setSearchNextCursor(page.nextCursor);
+      } else {
+        const params = new URLSearchParams({ view, limit: "30", cursor });
+        if (productDomain !== "all") params.set("productDomain", productDomain);
+        const page = await api<ThreadListResponse>(`/api/threads?${params.toString()}`);
+        if (paginationScopeRef.current !== requestScope) return;
+        setThreads((current) => {
+          const known = new Set(current.map((item) => item.id));
+          return [...current, ...page.threads.filter((item) => !known.has(item.id))];
+        });
+        setThreadNextCursor(page.nextCursor);
+      }
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Unable to load more conversations");
+    } finally {
+      setLoadingMore(false);
+    }
+  }
+
+  async function loadOlderMessages(): Promise<void> {
+    if (!detail?.nextBeforeSeq || loadingOlder) return;
+    setLoadingOlder(true);
+    try {
+      const page = await api<ThreadDetail>(
+        `/api/threads/${detail.id}?beforeSeq=${detail.nextBeforeSeq}&limit=50`,
+      );
+      if (selectedThreadRef.current !== page.id) return;
+      const currentDetail = detailRef.current;
+      if (!currentDetail || currentDetail.id !== page.id) return;
+      if (currentDetail.contentRevision !== page.contentRevision) {
+        const refreshed = await api<ThreadDetail>(`/api/threads/${page.id}?limit=50`);
+        if (selectedThreadRef.current !== refreshed.id) return;
+        setDetail(refreshed);
+        setExpandedMessages(Object.fromEntries(refreshed.messages.map((message) => [message.id, false])));
+        setNotice("The conversation changed, so it was refreshed before loading older messages.");
+        return;
+      }
+      const known = new Set(currentDetail.messages.map((message) => message.id));
+      setDetail({
+        ...page,
+        messages: [...page.messages.filter((message) => !known.has(message.id)), ...currentDetail.messages],
+      });
+      setExpandedMessages((current) => ({
+        ...Object.fromEntries(page.messages.map((message) => [message.id, false])),
+        ...current,
+      }));
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Unable to load older messages");
+    } finally {
+      setLoadingOlder(false);
+    }
+  }
+
   async function createDraft(): Promise<void> {
     if (!detail) return;
     setDrafting(true);
@@ -396,7 +480,7 @@ export function InboxApp({ view: viewProp, selectedThreadId }: InboxAppProps) {
     replyKey.current = null;
     setNotice("Reply sent");
     try {
-      const updatedThread = await api<ThreadDetail>(`/api/threads/${detail.id}`);
+      const updatedThread = await api<ThreadDetail>(`/api/threads/${detail.id}?limit=50`);
       setDetail(updatedThread);
       setDeliveryError(false);
       setExpandedMessages(
@@ -472,11 +556,12 @@ export function InboxApp({ view: viewProp, selectedThreadId }: InboxAppProps) {
     const countParams = new URLSearchParams();
     if (productDomain !== "all") countParams.set("productDomain", productDomain);
     try {
-      const [threadRows, countRows] = await Promise.all([
-        api<ThreadSummary[]>(`/api/threads?${listParams.toString()}`),
+      const [threadPage, countRows] = await Promise.all([
+        api<ThreadListResponse>(`/api/threads?${listParams.toString()}`),
         api<ThreadCounts>(`/api/threads/counts${countParams.toString() ? `?${countParams}` : ""}`),
       ]);
-      setThreads(threadRows);
+      setThreads(threadPage.threads);
+      setThreadNextCursor(threadPage.nextCursor);
       setCounts(countRows);
     } catch {
       setNotice("Email sent, but the inbox could not be refreshed. Reload to see it.");
@@ -609,11 +694,12 @@ export function InboxApp({ view: viewProp, selectedThreadId }: InboxAppProps) {
     const countParams = new URLSearchParams();
     if (productDomain !== "all") countParams.set("productDomain", productDomain);
 
-    const [threadRows, countRows] = await Promise.all([
-      api<ThreadSummary[]>(`/api/threads?${listParams.toString()}`),
+    const [threadPage, countRows] = await Promise.all([
+      api<ThreadListResponse>(`/api/threads?${listParams.toString()}`),
       api<ThreadCounts>(`/api/threads/counts${countParams.toString() ? `?${countParams}` : ""}`),
     ]);
-    setThreads(threadRows);
+    setThreads(threadPage.threads);
+    setThreadNextCursor(threadPage.nextCursor);
     setCounts(countRows);
 
     if (query.trim()) {
@@ -788,28 +874,37 @@ export function InboxApp({ view: viewProp, selectedThreadId }: InboxAppProps) {
               description={viewEmptyDescription(view, searchingActive)}
             />
           ) : (
-            visibleThreads.map((thread) => (
-              <Link
-                key={thread.id}
-                to="/thread/$threadId"
-                params={{ threadId: thread.id }}
-                search={{ view }}
-                className={`thread-row ${thread.unread ? "unread" : ""} ${selectedThreadId === thread.id ? "selected" : ""}`}
-              >
-                <span className="sender-avatar">{initials(thread.participantName, thread.participantAddress)}</span>
-                <span className="thread-copy">
-                  <span className="thread-line">
-                    <strong>{thread.participantName || thread.participantAddress}</strong>
-                    <time>{relativeTime(thread.updatedAt)}</time>
+            <>
+              {visibleThreads.map((thread) => (
+                <Link
+                  key={thread.id}
+                  to="/thread/$threadId"
+                  params={{ threadId: thread.id }}
+                  search={{ view }}
+                  className={`thread-row ${thread.unread ? "unread" : ""} ${selectedThreadId === thread.id ? "selected" : ""}`}
+                >
+                  <span className="sender-avatar">{initials(thread.participantName, thread.participantAddress)}</span>
+                  <span className="thread-copy">
+                    <span className="thread-line">
+                      <strong>{thread.participantName || thread.participantAddress}</strong>
+                      <time>{relativeTime(thread.updatedAt)}</time>
+                    </span>
+                    <span className="thread-subject">{thread.subject}</span>
+                    <span className="thread-preview">{thread.preview}</span>
+                    <span className="mailbox-chip" style={{ "--mailbox-color": thread.mailboxColor } as React.CSSProperties}>
+                      {thread.mailboxName}
+                    </span>
                   </span>
-                  <span className="thread-subject">{thread.subject}</span>
-                  <span className="thread-preview">{thread.preview}</span>
-                  <span className="mailbox-chip" style={{ "--mailbox-color": thread.mailboxColor } as React.CSSProperties}>
-                    {thread.mailboxName}
-                  </span>
-                </span>
-              </Link>
-            ))
+                </Link>
+              ))}
+              {(searchingActive ? searchNextCursor : threadNextCursor) && (
+                <div className="load-more-row">
+                  <Button variant="outline" size="sm" disabled={loadingMore} onClick={() => void loadMoreThreads()}>
+                    {loadingMore ? "Loading…" : "Load more"}
+                  </Button>
+                </div>
+              )}
+            </>
           )}
         </section>
 
@@ -842,7 +937,7 @@ export function InboxApp({ view: viewProp, selectedThreadId }: InboxAppProps) {
                 <span>{viewTitle(view)}</span>
               </Button>
               <div>
-                <p className="eyebrow">Email thread · {detail.messages.length} {detail.messages.length === 1 ? "message" : "messages"}</p>
+                <p className="eyebrow">Email thread · {detail.messageCount} {detail.messageCount === 1 ? "message" : "messages"}</p>
                 <h2>{detail.subject}</h2>
                 <div className="conversation-participants">
                   <span>{detail.participantName || detail.participantAddress}</span>
@@ -880,6 +975,14 @@ export function InboxApp({ view: viewProp, selectedThreadId }: InboxAppProps) {
                 <p className="delivery-unavailable-note" role="note">
                   Delivery status is unavailable right now.
                 </p>
+              )}
+
+              {detail.nextBeforeSeq && (
+                <div className="load-more-row load-older-row">
+                  <Button variant="outline" size="sm" disabled={loadingOlder} onClick={() => void loadOlderMessages()}>
+                    {loadingOlder ? "Loading…" : "Load older messages"}
+                  </Button>
+                </div>
               )}
 
               <div className="message-stack">

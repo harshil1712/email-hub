@@ -114,8 +114,9 @@ function createFactory(opts: {
     register(server, "email.list_threads", "List threads (optionally filtered, bounded)", {
       mailbox: z.string().optional().describe("Mailbox id"),
       productDomain: z.string().optional().describe("Product/Domain id"),
+      cursor: z.string().optional().describe("Cursor returned by a previous page"),
       limit: z.number().int().min(1).max(50).optional().describe("Max results"),
-    }, (a) => client.listThreads({ mailbox: a.mailbox, productDomain: a.productDomain, limit: a.limit }), auth, client, { readOnly: true });
+    }, (a) => client.listThreads({ mailbox: a.mailbox, productDomain: a.productDomain, cursor: a.cursor, limit: a.limit }), auth, client, { readOnly: true });
     register(server, "email.search_threads", "Search threads by query (bounded)", {
       q: z.string().describe("Search query"),
       mailbox: z.string().optional().describe("Mailbox id"),

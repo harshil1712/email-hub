@@ -1,4 +1,4 @@
-import { and, eq, inArray, ne, sql } from "drizzle-orm";
+import { and, eq, inArray, lt, ne, or, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/d1";
 import { Hono } from "hono";
 import { z } from "zod";
@@ -19,6 +19,7 @@ import type { AuthContext } from "./token-auth";
 import {
   DELIVERY_EVENT_SUFFIXES,
   type AdminDeliveryReadinessResponse,
+  type AdminOperationsHealthResponse,
   type DeliveryReadinessDomain,
   type DeliveryReadinessStatus,
 } from "../src/lib/api";
@@ -27,11 +28,16 @@ import {
   inboundObjects,
   mailboxes,
   messageRoutes,
+  migrationJobs,
   outboundRoutes,
   productDomains,
+  reconciliationCheckpoints,
+  routeRepairRequests,
+  sendIntentProjection,
   threads,
 } from "./db/schema";
 import { normalizeMailboxAddress } from "./email-utils";
+import { ROUTE_REPAIR_PENDING } from "./route-repair";
 
 type AdminEnv = {
   Bindings: Env;
@@ -610,6 +616,86 @@ export function createAdminRouter() {
    * exposed — only counts and timestamps. Token boundaries are preserved with
    * the same admin boundary helpers as the rest of the router.
    */
+  admin.get("/operations-health", async (context) => {
+    const auth = context.get("auth");
+    if (
+      auth.kind !== "access" &&
+      (auth.boundary.productDomainId !== null || auth.boundary.mailboxId !== null)
+    ) {
+      return context.json({ error: "Workspace-wide operator scope required" }, 403);
+    }
+
+    const db = drizzle(context.env.DB);
+    const now = new Date();
+    const staleAfterSeconds = 15 * 60;
+    const staleBefore = new Date(now.getTime() - staleAfterSeconds * 1000);
+    const [sendRow] = await db
+      .select({ count: sql<number>`count(*)` })
+      .from(sendIntentProjection)
+      .where(
+        and(
+          or(eq(sendIntentProjection.state, "submitting"), eq(sendIntentProjection.state, "uncertain")),
+          lt(sendIntentProjection.updatedAt, staleBefore),
+        ),
+      );
+    const [deliveryRow] = await db
+      .select({ count: sql<number>`count(*)` })
+      .from(deliveryEventReceipts)
+      .where(
+        and(
+          ne(deliveryEventReceipts.processingState, "complete"),
+          lt(deliveryEventReceipts.updatedAt, staleBefore),
+        ),
+      );
+    const [repairRow] = await db
+      .select({ count: sql<number>`count(*)` })
+      .from(routeRepairRequests)
+      .where(
+        and(
+          eq(routeRepairRequests.state, ROUTE_REPAIR_PENDING),
+          lt(routeRepairRequests.updatedAt, staleBefore),
+        ),
+      );
+    const [migrationRow] = await db
+      .select({ count: sql<number>`count(*)` })
+      .from(migrationJobs)
+      .where(inArray(migrationJobs.status, ["pending", "running"]));
+    const [reconciliationRow] = await db
+      .select({ latest: sql<number | null>`max(${reconciliationCheckpoints.updatedAt})` })
+      .from(reconciliationCheckpoints);
+
+    const staleSendIntents = sendRow?.count ?? 0;
+    const staleDeliveryEvents = deliveryRow?.count ?? 0;
+    const staleRouteRepairs = repairRow?.count ?? 0;
+    const pendingMigrationJobs = migrationRow?.count ?? 0;
+    const lastReconciliationEpoch = reconciliationRow?.latest ?? null;
+    const reconciliationCurrent =
+      lastReconciliationEpoch !== null &&
+      now.getTime() - lastReconciliationEpoch * 1000 <= 2 * staleAfterSeconds * 1000;
+    const response: AdminOperationsHealthResponse = {
+      checkedAt: now.toISOString(),
+      staleAfterSeconds,
+      staleSendIntents,
+      staleDeliveryEvents,
+      staleRouteRepairs,
+      pendingMigrationJobs,
+      lastReconciliationAt:
+        lastReconciliationEpoch === null
+          ? null
+          : new Date(lastReconciliationEpoch * 1000).toISOString(),
+      reconciliationCurrent,
+      healthy:
+        reconciliationCurrent &&
+        staleSendIntents === 0 &&
+        staleDeliveryEvents === 0 &&
+        staleRouteRepairs === 0 &&
+        pendingMigrationJobs === 0,
+    };
+    return context.json(response, response.healthy ? 200 : 503, {
+      "Cache-Control": "no-store",
+    });
+  });
+
   admin.get("/delivery-readiness", async (context) => {
     const db = drizzle(context.env.DB);
     const auth = context.get("auth");

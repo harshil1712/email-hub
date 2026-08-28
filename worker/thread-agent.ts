@@ -48,6 +48,7 @@ import {
   isSearchConfigured,
   uploadSearchDocument,
 } from "./search-adapter";
+import { fixedWindowStart, rateLimitAllows } from "./rate-limit";
 import {
   buildDedupeKey,
   cleanPreview,
@@ -119,6 +120,11 @@ export type { ThreadDeliveriesResult } from "./delivery-read";
 
 const MAX_NORMALIZED_TEXT = 200_000;
 const MAX_NORMALIZED_HTML = 200_000;
+const AI_DRAFT_RATE_WINDOW_SECONDS = 5 * 60;
+const AI_DRAFT_RATE_LIMIT = 10;
+const AI_CONTEXT_MESSAGE_LIMIT = 20;
+const AI_CONTEXT_TOTAL_CHARS = 40_000;
+const AI_CONTEXT_MESSAGE_CHARS = 8_000;
 
 /** Canonical message committed by a ThreadAgent (serializable RPC result). */
 export interface CanonicalMessage {
@@ -170,6 +176,7 @@ export interface ThreadDetailResult {
   stateRevision: number;
   lastActivityAt: number;
   messages: CanonicalMessage[];
+  nextBeforeSeq: number | null;
 }
 
 export interface InboundDraft {
@@ -559,6 +566,10 @@ export class ThreadAgent extends Agent<Env> {
     contentRevision: number;
     occurredAt: number;
   }): void {
+    // Full-body search is optional. When no binding/instance is configured,
+    // canonical mail still commits normally and no permanently pending search
+    // work accumulates in every ThreadAgent.
+    if (!isSearchConfigured(this.env)) return;
     const state = this.getThreadState();
     if (!state) throw new Error("Thread state not initialized");
     const payload: SearchDocumentProjectionPayload = {
@@ -734,6 +745,15 @@ export class ThreadAgent extends Agent<Env> {
     for (const row of rows) {
       if (row.kind === PROJECTION_KIND_SEARCH_DOCUMENT) {
         if (!handleSearch) continue; // essential scope leaves search rows pending
+        if (!isSearchConfigured(this.env)) {
+          // AI Search was intentionally disabled after this row was created.
+          // The index is derived, never canonical; retire legacy pending work so
+          // reconciliation does not retry forever. A future opt-in rollout must
+          // run an explicit canonical-message backfill.
+          this.completeOutboxRow(row.idempotency_key);
+          completed++;
+          continue;
+        }
         try {
           await this.processSearchDocument(row);
           this.completeOutboxRow(row.idempotency_key);
@@ -902,9 +922,9 @@ export class ThreadAgent extends Agent<Env> {
    * document from canonical SQLite content, writes it to a deterministic safe R2
    * key (overwrite is acceptable; the document is derived and immutable per
    * message), then uploads it idempotently to the configured AI Search instance.
-   * Throws on any failure so the caller leaves the row pending with a bounded
-   * retry. When AI Search is not configured this throws `search_unprovisioned`
-   * so the row stays pending until provisioning.
+   * Throws on service failure so the caller leaves the row pending with a
+   * bounded retry. Disabled search rows are retired by `flushProjections`
+   * before this method is called.
    */
   private async processSearchDocument(row: {
     payload: string;
@@ -930,8 +950,8 @@ export class ThreadAgent extends Agent<Env> {
       serialized,
       { httpMetadata: { contentType: "application/json" } },
     );
-    // Upload idempotently by item name (same name replaces). A missing
-    // instance throws so the row stays pending (deferred) until provisioned.
+    // Upload idempotently by item name (same name replaces). A configured but
+    // unavailable instance throws so the row stays pending for retry.
     await uploadSearchDocument(
       this.env,
       searchItemName(payload.threadId, payload.messageId),
@@ -3403,7 +3423,7 @@ export class ThreadAgent extends Agent<Env> {
          LIMIT ?`,
         input.beforeSeq ?? null,
         input.beforeSeq ?? null,
-        limit,
+        limit + 1,
       )
       .toArray() as {
       id: string;
@@ -3418,9 +3438,12 @@ export class ThreadAgent extends Agent<Env> {
       to_address: string | null;
     }[];
 
+    const hasMore = messages.length > limit;
+    const page = messages.slice(0, limit);
+
     // Bounded attachment metadata for the returned page. Attachments are
     // ordered by their deterministic object-key index so display order is stable.
-    const messageIds = messages.map((m) => m.id);
+    const messageIds = page.map((m) => m.id);
     const attachmentRows = messageIds.length
       ? (this.ctx.storage.sql
           .exec(
@@ -3461,7 +3484,7 @@ export class ThreadAgent extends Agent<Env> {
       attachmentsByMessage.set(row.message_id, list);
     }
 
-    const ordered = messages
+    const ordered = page
       .slice()
       .reverse()
       .map((message) => ({
@@ -3498,6 +3521,7 @@ export class ThreadAgent extends Agent<Env> {
       stateRevision: state.state_revision,
       lastActivityAt: state.last_activity_at,
       messages: ordered,
+      nextBeforeSeq: hasMore && page.length > 0 ? page[page.length - 1].thread_seq : null,
     };
   }
 
@@ -3822,6 +3846,39 @@ export class ThreadAgent extends Agent<Env> {
 
   // ---- AI draft ---------------------------------------------------------------------
 
+  private async consumeAiDraftRateLimit(actorSubject: string, nowEpoch: number): Promise<boolean> {
+    const windowStartedAt = fixedWindowStart(nowEpoch, AI_DRAFT_RATE_WINDOW_SECONDS);
+    const actorHash = await sha256(new TextEncoder().encode(actorSubject));
+    const bucket = `draft-rate-v1:${actorHash}:${windowStartedAt}`;
+    let allowed = false;
+    this.ctx.storage.transactionSync(() => {
+      const row = this.ctx.storage.sql
+        .exec(
+          `SELECT count(*) AS request_count FROM ai_runs
+           WHERE model = '__rate_limit__' AND prompt_version = ?`,
+          bucket,
+        )
+        .toArray()[0] as { request_count: number } | undefined;
+      if (!rateLimitAllows(row?.request_count ?? 0, AI_DRAFT_RATE_LIMIT)) return;
+      // Reuse the existing non-content AI telemetry table instead of expanding
+      // the Agent schema during a code rollout. The actor is one-way hashed and
+      // the synthetic model marker keeps attempts distinct from model runs.
+      this.ctx.storage.sql.exec(
+        `INSERT INTO ai_runs (
+           id, model, prompt_version, finish_reason, tokens_input, tokens_output, error_category
+         ) VALUES (?, '__rate_limit__', ?, 'attempt', NULL, NULL, NULL)`,
+        crypto.randomUUID(),
+        bucket,
+      );
+      this.ctx.storage.sql.exec(
+        "DELETE FROM ai_runs WHERE model = '__rate_limit__' AND created_at < ?",
+        nowEpoch - 86_400,
+      );
+      allowed = true;
+    });
+    return allowed;
+  }
+
   /**
    * Creates an ephemeral AI reply draft from bounded structured canonical
    * context. Never persists the draft body. Records only non-content telemetry.
@@ -3829,7 +3886,7 @@ export class ThreadAgent extends Agent<Env> {
    * with a conflict so the client reloads.
    */
   @callable()
-  async createDraft(input: { basedOnContentRevision: number }): Promise<{
+  async createDraft(input: { basedOnContentRevision: number; actorSubject: string }): Promise<{
     draft: string;
     basedOnContentRevision: number;
     latestMessageId: string | null;
@@ -3840,12 +3897,32 @@ export class ThreadAgent extends Agent<Env> {
     if (input.basedOnContentRevision !== state.content_revision) {
       throw new Error("Thread changed while drafting; reload and try again");
     }
+    if (!(await this.consumeAiDraftRateLimit(input.actorSubject, Math.floor(Date.now() / 1000)))) {
+      throw new Error("AI draft rate limit exceeded");
+    }
 
-    const context = this.ctx.storage.sql
+    // Allocate the context budget newest-first, then restore chronological
+    // order for the model. This bounds both pathological message size and long
+    // threads without dropping the most relevant recent conversation.
+    const newest = this.ctx.storage.sql
       .exec(
-        `SELECT direction, sender_identity, plain_text FROM messages ORDER BY thread_seq ASC LIMIT 50`,
+        `SELECT direction, sender_identity, plain_text FROM messages
+         ORDER BY thread_seq DESC LIMIT ?`,
+        AI_CONTEXT_MESSAGE_LIMIT,
       )
       .toArray() as { direction: string; sender_identity: string; plain_text: string }[];
+    let remainingChars = AI_CONTEXT_TOTAL_CHARS;
+    const context = newest
+      .map((message) => {
+        const text = message.plain_text.slice(
+          0,
+          Math.min(AI_CONTEXT_MESSAGE_CHARS, remainingChars),
+        );
+        remainingChars -= text.length;
+        return { ...message, plain_text: text };
+      })
+      .filter((message) => message.plain_text.length > 0)
+      .reverse();
 
     const db = drizzle(this.env.DB);
     const [mailbox] = await db

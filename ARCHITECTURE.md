@@ -186,20 +186,25 @@ operations. The initial operation is one-shot reply drafting through the AI SDK
 `generateText()` API. The Agent supplies bounded context from canonical
 messages; the model does not own or persist the conversation.
 
-### 4.7 AI Search
+### 4.7 Optional AI Search
 
-AI Search is the global full-body search index. It indexes normalized text
-documents written to R2 and uses folder/custom metadata to identify
-Product/Domain, mailbox, thread, and message boundaries. Use retrieval-only `search()`
-for inbox search; do not ask AI Search to generate the inbox result.
+AI Search is an optional derived full-body search index, not a dependency of the
+canonical email or AI-drafting paths. When configured, it indexes normalized
+text documents written to R2 and uses folder/custom metadata to identify
+Product/Domain, mailbox, thread, and message boundaries. Use retrieval-only
+`search()` for inbox search; do not ask AI Search to generate the inbox result.
 
-D1 continues to provide immediate metadata search and filtering by subject,
-participant, mailbox, status, and timestamps. Full-body hybrid search is
-eventually consistent and the UI must indicate when newly ingested content is
-still being indexed.
+D1 always provides immediate metadata search and filtering by subject,
+participant, mailbox, status, and timestamps. When AI Search is disabled,
+ThreadAgents do not enqueue indexing work and the API reports full-body search
+as unavailable. This prevents an optional integration from creating an
+unbounded retry backlog. Enabling it for an existing workspace requires an
+explicit canonical-message backfill.
 
-Every AI Search hit is re-authorized and hydrated through D1 and its
-`ThreadAgent`; search results are never an authorization source.
+When enabled, full-body hybrid search is eventually consistent and the UI must
+indicate indexing state. Every AI Search hit is re-authorized and hydrated
+through D1 and its `ThreadAgent`; search results are never an authorization
+source.
 
 ### 4.8 Email Service events
 
@@ -669,13 +674,14 @@ D1 answers subject, participant, Product/Domain, mailbox, status, label, and dat
 filters from thread projections. It also supplies cursor pagination and stable
 result ordering.
 
-### Full-body search
+### Optional full-body search
 
-After a message commit, the ThreadAgent outbox writes a normalized R2 search
+When AI Search is configured, a message commit enqueues a normalized R2 search
 document containing searchable text and non-secret identifiers. AI Search
 indexes those documents for hybrid keyword/semantic retrieval with
 Product/Domain, mailbox, thread, and timestamp boundaries encoded in
-folder/metadata.
+folder/metadata. When it is disabled, D1 metadata search remains available and
+no search-document outbox work is created.
 
 Search results return identifiers and snippets. The Worker rechecks D1
 authorization and fetches canonical content from the ThreadAgent. Deleted or

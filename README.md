@@ -36,10 +36,16 @@ Email sending is disabled by default.
 
 ## Deploy to Cloudflare
 
+Follow [`PRODUCTION_RUNBOOK.md`](./PRODUCTION_RUNBOOK.md) for the external
+configuration gate, health/alert checks, backups, restore drill, and live staging
+acceptance. Passing local commands alone is not production validation.
+
 Use the button above to clone the project into your GitHub or GitLab account,
 provision its supported Cloudflare resources, and deploy it with Workers Builds.
 The D1 database, R2 bucket, delivery-event queue, and Durable Object namespaces
-are provisioned automatically, and the deploy command applies the D1 migrations.
+are provisioned automatically. The deploy command applies additive D1 migrations
+before activating the new Worker code so a schema failure cannot leave new code
+serving against an old database.
 The deployed workspace starts empty; create your own Product/Domain groups and
 mailboxes from `/admin`.
 
@@ -53,8 +59,8 @@ Deploy command: npm run deploy
 
 The initial deployment keeps email sending disabled and is not production-ready
 on its own. Complete the [Cloudflare setup](#cloudflare-setup) to configure
-Email Routing, Email Sending, AI Search, secrets, Cloudflare Access, and a
-protected custom domain.
+Email Routing, Email Sending, secrets, Cloudflare Access, and a protected custom
+domain. AI Search is an optional enhancement, not a launch requirement.
 
 ## Local development
 
@@ -95,8 +101,10 @@ Authentication fails closed. Unauthenticated and unauthorized requests receive
 a non-2xx response and cannot read email, generate drafts, or send replies. This
 includes a missing or unknown `AUTH_MODE`, missing or malformed Access
 configuration (`ACCESS_TEAM_DOMAIN` / `ACCESS_AUD`), a missing token, or an
-invalid token. `/health` and the inbound email handler are not subject to this
-middleware.
+invalid token. `/health`, `/health/live`, and the inbound email handler are not
+subject to this middleware. `/health/live` checks only the Worker process;
+`/health` fails with 503 until required production bindings, Access secrets, and
+the latest D1 migration are present.
 
 ### Auth mode
 
@@ -219,8 +227,10 @@ export EMAIL_HUB_TOKEN=eh_...
 
 npm run cli -- product-domains list
 npm run cli -- mailboxes list
-npm run cli -- threads list
+npm run cli -- threads list [--cursor <nextCursor>] [--limit 100]
 npm run cli -- threads show <threadId>
+npm run cli -- backup --output backup.ndjson
+npm run backup:verify -- backup.ndjson
 npm run cli -- search --q "retry strategy"
 npm run cli -- mark-read <threadId>
 npm run cli -- mark-unread <threadId>
@@ -307,54 +317,58 @@ never persisted; there is no autonomous sending.
 
 ## Cloudflare setup
 
-1. Build with `npm run build`, then deploy with `npm run deploy`; Wrangler
-   provisions D1, R2, Queues, and Durable Objects and then applies the D1
-   migrations automatically. Workers Builds runs these as separate commands.
-2. Create the `email-hub-messages` AI Search instance (see below).
-3. Create Product/Domain groups and mailboxes at `/admin`. Replace the example
+1. Build with `npm run build`, then deploy with `npm run deploy`; the deploy
+   command applies additive D1 migrations before activating new Worker code.
+   Workers Builds provisions D1, R2, Queues, and Durable Objects before running
+   the configured deploy command.
+2. Create Product/Domain groups and mailboxes at `/admin`. Replace the example
    addresses in the `send_email` binding with those mailbox addresses before
    enabling outbound email; each sender must be present in the binding allow-list.
-4. Onboard each domain in Cloudflare Email Sending and Email Routing.
-5. Route each mailbox address to this Worker.
-6. Subscribe the Email Sending lifecycle queue (`email-hub-email-events`) to each
+3. Onboard each domain in Cloudflare Email Sending and Email Routing.
+4. Route each mailbox address to this Worker.
+5. Subscribe the Email Sending lifecycle queue (`email-hub-email-events`) to each
    sending domain so delivery events reach the Worker's `queue` handler.
-7. Set `EMAIL_SECRET` with `npx wrangler secret put EMAIL_SECRET`.
-8. Set the `AUTH_MODE` secret to `access` with `npx wrangler secret put AUTH_MODE`.
-9. Add a custom domain, protect it with Cloudflare Access, and keep `workers_dev` and preview URLs disabled.
-10. Set the `ACCESS_TEAM_DOMAIN` and `ACCESS_AUD` secrets for the Cloudflare Access application.
-11. Set `SEND_ENABLED` to `true` only after authentication and routing are configured.
+6. Set `EMAIL_SECRET` with `npx wrangler secret put EMAIL_SECRET`.
+7. Set the `AUTH_MODE` secret to `access` with `npx wrangler secret put AUTH_MODE`.
+8. Add a custom domain, protect it with Cloudflare Access, and keep `workers_dev` and preview URLs disabled.
+9. Set the `ACCESS_TEAM_DOMAIN` and `ACCESS_AUD` secrets for the Cloudflare Access application.
+10. Set `SEND_ENABLED` to `true` only after authentication and routing are configured.
 
-### AI Search provisioning
+### Optional AI Search provisioning
 
-Full-body hybrid search is eventual and remote-only. AI Search does not run
-locally, so the Worker never depends on it: canonical inbound/outbound and D1
-metadata search work regardless of its availability. When the AI Search
-instance is missing, `/api/search` returns metadata results with
-`fullBodyAvailable:false` and search outbox items remain pending for
-reconciliation, so nothing is lost.
+AI Search is not required for inbound mail, outbound mail, metadata search, or
+Workers AI reply drafting. Without it, `/api/search` searches D1 subject,
+participant, mailbox, status, and preview metadata and returns
+`fullBodyAvailable:false`. No search-index outbox work is created, so disabling
+the feature cannot build up an unbounded retry backlog.
 
-The Worker binds the `default` AI Search namespace to `env.AI_SEARCH` and looks
-up the instance named by the `AI_SEARCH_INSTANCE` var (`email-hub-messages`).
-The instance must be created explicitly once (the Worker never creates it
-silently). Create it in the Cloudflare dashboard (AI Search → Create instance →
-`email-hub-messages`) or with Wrangler. The Worker uploads normalized search
-documents through the Items API, so the instance should use built-in storage
-(no external data source):
+To opt into full-body hybrid search, create a built-in-storage instance:
 
 ```bash
 npx wrangler ai-search create email-hub-messages --type builtin
 ```
 
-To test retrieval once indexed:
+Then add both the instance variable and namespace binding to `wrangler.jsonc`:
 
-```bash
-npx wrangler ai-search search email-hub-messages --query "account question"
+```jsonc
+{
+  "vars": {
+    "AI_SEARCH_INSTANCE": "email-hub-messages"
+  },
+  "ai_search_namespaces": [
+    {
+      "binding": "AI_SEARCH",
+      "namespace": "default",
+      "remote": true
+    }
+  ]
+}
 ```
 
-Because AI Search is remote-only, `wrangler dev` proxies to the deployed
-instance (the `ai_search_namespaces.remote: true` binding). Local-only
-development sees metadata search with `fullBodyAvailable:false` until an
-instance is provisioned.
+Run `npm run cf-typegen` after changing the binding. New canonical messages will
+then be indexed. Enabling the feature for an existing workspace also requires an
+explicit backfill of its canonical messages; do not assume older mail was
+indexed automatically.
 
 ## Commands
 

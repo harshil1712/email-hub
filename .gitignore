@@ -8,4 +8,5 @@ worker-configuration.d.ts
 src/routeTree.gen.ts
 .tanstack/
 *.log
+backup-*.ndjson
 .DS_Store

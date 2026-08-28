@@ -6,6 +6,8 @@
 
 export const EMAIL_AGENT_SCHEMA_VERSION = 1;
 export const INGRESS_CLAIM_LEASE_SECONDS = 5 * 60;
+export const INGRESS_RATE_WINDOW_SECONDS = 60;
+export const INGRESS_MAILBOX_RATE_LIMIT = 300;
 
 export interface EmailAgentSchemaMigration {
   version: number;

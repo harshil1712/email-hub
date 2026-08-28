@@ -18,8 +18,8 @@ import type {
   SendIntentResult,
   ThreadCounts,
   ThreadDetail,
+  ThreadListResponse,
   ThreadStatusResponse,
-  ThreadSummary,
 } from "./api";
 import type {
   ApiScope,
@@ -137,7 +137,7 @@ export class EmailHubClient {
     view?: "inbox" | "sent" | "resolved";
     cursor?: string;
     limit?: number;
-  }): Promise<ThreadSummary[]> {
+  }): Promise<ThreadListResponse> {
     return this.request("GET", "/api/threads", {
       query: {
         mailbox: filters?.mailbox,
@@ -185,8 +185,13 @@ export class EmailHubClient {
     });
   }
 
-  async getThread(threadId: string): Promise<ThreadDetail> {
-    return this.request("GET", `/api/threads/${encodeURIComponent(threadId)}`);
+  async getThread(
+    threadId: string,
+    page?: { beforeSeq?: number; limit?: number },
+  ): Promise<ThreadDetail> {
+    return this.request("GET", `/api/threads/${encodeURIComponent(threadId)}`, {
+      query: { beforeSeq: page?.beforeSeq, limit: page?.limit },
+    });
   }
 
   /**
