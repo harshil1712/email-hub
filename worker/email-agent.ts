@@ -17,10 +17,16 @@ import {
   normalizedSenderMatchesThreadParticipant,
   orderedReferenceCandidates,
   r2RawObjectKey,
+  routingKey,
   resolveOccurredAt,
   splitReferencesHeader,
   toAttachmentBytes,
 } from "./email-utils";
+import {
+  decideIngressReceiptClaim,
+  emailAgentMigrationsToApply,
+  INGRESS_CLAIM_LEASE_SECONDS,
+} from "./email-agent-schema";
 import type { InboundDraft } from "./thread-agent";
 
 interface ReplyRequest {
@@ -46,7 +52,251 @@ interface AddressLike {
  * migration compatibility.
  */
 export class EmailAgent extends Agent<Env> {
+  private readSchemaVersion(): number {
+    try {
+      return this.ctx.storage.sql
+        .exec("SELECT version FROM schema_meta WHERE id = 1")
+        .toArray()[0]?.version as number;
+    } catch {
+      return 0;
+    }
+  }
+
+  private ensureSchema(): void {
+    for (const migration of emailAgentMigrationsToApply(this.readSchemaVersion())) {
+      this.ctx.storage.transactionSync(() => {
+        for (const statement of migration.statements) this.ctx.storage.sql.exec(statement);
+        this.ctx.storage.sql.exec(
+          `INSERT INTO schema_meta (id, version) VALUES (1, ?)
+           ON CONFLICT(id) DO UPDATE SET version = excluded.version, updated_at = unixepoch()`,
+          migration.version,
+        );
+      });
+    }
+  }
+
+  override async onStart(): Promise<void> {
+    this.ensureSchema();
+  }
+
+  /**
+   * Serializes a mailbox-local dedupe claim in Agent SQLite. A live lease makes
+   * an interleaved duplicate a successful no-op; a stale/failed lease can be
+   * reclaimed while preserving the exact same thread UUID.
+   */
+  private claimInboundReceipt(input: {
+    dedupeKey: string;
+    objectKey: string;
+    preferredThreadId: string | null;
+    nowEpoch: number;
+  }):
+    | { action: "dispatch"; claimToken: string; threadId: string; routingResolved: boolean }
+    | { action: "already_complete" | "already_claimed" } {
+    let result:
+      | { action: "dispatch"; claimToken: string; threadId: string; routingResolved: boolean }
+      | { action: "already_complete" | "already_claimed" } = { action: "already_claimed" };
+
+    this.ctx.storage.transactionSync(() => {
+      const existing = this.ctx.storage.sql
+        .exec(
+          `SELECT thread_id, routing_resolved, processing_state, lease_expires_at
+           FROM inbound_receipts WHERE dedupe_key = ?`,
+          input.dedupeKey,
+        )
+        .toArray()[0] as
+        | {
+            thread_id: string;
+            routing_resolved: number;
+            processing_state: string;
+            lease_expires_at: number | null;
+          }
+        | undefined;
+      const decision = decideIngressReceiptClaim(
+        existing
+          ? {
+              processingState: existing.processing_state,
+              leaseExpiresAt: existing.lease_expires_at,
+            }
+          : null,
+        input.nowEpoch,
+      );
+      if (decision !== "dispatch") {
+        result = { action: decision };
+        return;
+      }
+
+      const claimToken = crypto.randomUUID();
+      const threadId = existing?.thread_id ?? input.preferredThreadId ?? crypto.randomUUID();
+      const routingResolved = existing
+        ? existing.routing_resolved === 1
+        : input.preferredThreadId !== null;
+      const leaseExpiresAt = input.nowEpoch + INGRESS_CLAIM_LEASE_SECONDS;
+      if (existing) {
+        this.ctx.storage.sql.exec(
+          `UPDATE inbound_receipts SET claim_token = ?, lease_expires_at = ?,
+             attempts = attempts + 1, last_error = NULL, updated_at = ?
+           WHERE dedupe_key = ?`,
+          claimToken,
+          leaseExpiresAt,
+          input.nowEpoch,
+          input.dedupeKey,
+        );
+      } else {
+        this.ctx.storage.sql.exec(
+          `INSERT INTO inbound_receipts (
+             dedupe_key, object_key, thread_id, routing_resolved,
+             processing_state, claim_token, lease_expires_at, attempts,
+             created_at, updated_at
+           ) VALUES (?, ?, ?, ?, 'pending', ?, ?, 1, ?, ?)`,
+          input.dedupeKey,
+          input.objectKey,
+          threadId,
+          routingResolved ? 1 : 0,
+          claimToken,
+          leaseExpiresAt,
+          input.nowEpoch,
+          input.nowEpoch,
+        );
+      }
+      result = { action: "dispatch", claimToken, threadId, routingResolved };
+    });
+    return result;
+  }
+
+  private resolveLocalRoutingCandidates(candidates: string[]): string | null {
+    for (const candidate of candidates) {
+      const row = this.ctx.storage.sql
+        .exec("SELECT thread_id FROM routing_keys WHERE routing_key = ?", candidate)
+        .toArray()[0] as { thread_id: string } | undefined;
+      if (row?.thread_id) return row.thread_id;
+    }
+    return null;
+  }
+
+  private setResolvedThread(dedupeKey: string, claimToken: string, threadId: string): void {
+    this.ctx.storage.sql.exec(
+      `UPDATE inbound_receipts SET thread_id = ?, routing_resolved = 1, updated_at = unixepoch()
+       WHERE dedupe_key = ? AND claim_token = ? AND processing_state = 'pending'`,
+      threadId,
+      dedupeKey,
+      claimToken,
+    );
+  }
+
+  private recordPendingDispatch(input: {
+    dedupeKey: string;
+    objectKey: string;
+    threadId: string;
+  }): void {
+    this.ctx.storage.sql.exec(
+      `INSERT INTO pending_dispatches (
+         dedupe_key, object_key, thread_id, state, attempts, updated_at
+       ) VALUES (?, ?, ?, 'pending', 0, unixepoch())
+       ON CONFLICT(dedupe_key) DO UPDATE SET
+         object_key = excluded.object_key,
+         thread_id = excluded.thread_id,
+         state = 'pending',
+         updated_at = unixepoch()`,
+      input.dedupeKey,
+      input.objectKey,
+      input.threadId,
+    );
+  }
+
+  private completeInboundReceipt(input: {
+    dedupeKey: string;
+    claimToken: string;
+    threadId: string;
+    routingKeys: string[];
+  }): void {
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec(
+        `UPDATE inbound_receipts SET processing_state = 'complete', thread_id = ?,
+           routing_resolved = 1, claim_token = NULL, lease_expires_at = NULL,
+           last_error = NULL, updated_at = unixepoch()
+         WHERE dedupe_key = ? AND claim_token = ?`,
+        input.threadId,
+        input.dedupeKey,
+        input.claimToken,
+      );
+      this.ctx.storage.sql.exec(
+        `UPDATE pending_dispatches SET state = 'complete', attempts = attempts + 1,
+           last_error = NULL, updated_at = unixepoch() WHERE dedupe_key = ?`,
+        input.dedupeKey,
+      );
+      for (const key of new Set(input.routingKeys.filter(Boolean))) {
+        this.ctx.storage.sql.exec(
+          `INSERT INTO routing_keys (routing_key, thread_id) VALUES (?, ?)
+           ON CONFLICT(routing_key) DO NOTHING`,
+          key,
+          input.threadId,
+        );
+      }
+    });
+  }
+
+  private failInboundReceipt(dedupeKey: string, claimToken: string, error: string): void {
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec(
+        `UPDATE inbound_receipts SET claim_token = NULL, lease_expires_at = 0,
+           last_error = ?, updated_at = unixepoch()
+         WHERE dedupe_key = ? AND claim_token = ?`,
+        error,
+        dedupeKey,
+        claimToken,
+      );
+      this.ctx.storage.sql.exec(
+        `UPDATE pending_dispatches SET attempts = attempts + 1, last_error = ?,
+           updated_at = unixepoch() WHERE dedupe_key = ?`,
+        error,
+        dedupeKey,
+      );
+    });
+  }
+
+  private recordRecoveredComplete(input: {
+    dedupeKey: string;
+    objectKey: string;
+    threadId: string;
+    providerMessageId: string | null;
+  }): void {
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec(
+        `INSERT INTO inbound_receipts (
+           dedupe_key, object_key, thread_id, routing_resolved, processing_state,
+           attempts, created_at, updated_at
+         ) VALUES (?, ?, ?, 1, 'complete', 1, unixepoch(), unixepoch())
+         ON CONFLICT(dedupe_key) DO UPDATE SET
+           thread_id = excluded.thread_id, routing_resolved = 1,
+           processing_state = 'complete', claim_token = NULL,
+           lease_expires_at = NULL, last_error = NULL, updated_at = unixepoch()`,
+        input.dedupeKey,
+        input.objectKey,
+        input.threadId,
+      );
+      this.ctx.storage.sql.exec(
+        `INSERT INTO pending_dispatches (dedupe_key, object_key, thread_id, state, attempts)
+         VALUES (?, ?, ?, 'complete', 1)
+         ON CONFLICT(dedupe_key) DO UPDATE SET
+           thread_id = excluded.thread_id, state = 'complete',
+           last_error = NULL, updated_at = unixepoch()`,
+        input.dedupeKey,
+        input.objectKey,
+        input.threadId,
+      );
+      if (input.providerMessageId) {
+        this.ctx.storage.sql.exec(
+          `INSERT INTO routing_keys (routing_key, thread_id) VALUES (?, ?)
+           ON CONFLICT(routing_key) DO NOTHING`,
+          routingKey(input.providerMessageId),
+          input.threadId,
+        );
+      }
+    });
+  }
+
   async onEmail(email: AgentEmail): Promise<void> {
+    this.ensureSchema();
     if (email.rawSize > MAX_RAW_EMAIL_BYTES) {
       email.setReject("Message too large");
       return;
@@ -115,12 +365,44 @@ export class EmailAgent extends Agent<Env> {
       .limit(1);
 
     if (receipt?.processingState === INBOUND_COMPLETE) {
-      // Already fully dispatched and committed; nothing further to do.
+      // Import completed legacy/D1 state into the mailbox-local receipt store so
+      // later duplicates remain local no-ops. A complete row should always have
+      // a thread id; if it does not, D1 still remains the conservative authority.
+      if (receipt.threadId) {
+        this.recordRecoveredComplete({
+          dedupeKey,
+          objectKey,
+          threadId: receipt.threadId,
+          providerMessageId: headerMessageId,
+        });
+      }
       return;
     }
 
-    // Now parse (raw already preserved).
-    const parsed = await PostalMime.parse(raw);
+    const claim = this.claimInboundReceipt({
+      dedupeKey,
+      objectKey,
+      preferredThreadId: receipt?.threadId ?? null,
+      nowEpoch: Math.floor(now.getTime() / 1000),
+    });
+    if (claim.action !== "dispatch") {
+      // Another invocation for this mailbox already owns the live lease, or the
+      // receipt is complete. Raw MIME is durably preserved, so acknowledging
+      // this duplicate cannot lose the message.
+      return;
+    }
+
+    // Now parse (raw already preserved). Release the lease on deterministic
+    // pre-dispatch failures so an immediate provider retry can reclaim the same
+    // mailbox-local receipt/thread instead of waiting for lease expiry.
+    let parsed: Awaited<ReturnType<typeof PostalMime.parse>>;
+    try {
+      parsed = await PostalMime.parse(raw);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Email parse failed";
+      this.failInboundReceipt(dedupeKey, claim.claimToken, message.slice(0, 500));
+      throw error;
+    }
     const providerMessageId = headerMessageId ?? (parsed.messageId?.trim() || null);
 
     // Resolve an existing thread by In-Reply-To, then References newest-first.
@@ -128,9 +410,14 @@ export class EmailAgent extends Agent<Env> {
     const candidates = orderedReferenceCandidates(parsed.inReplyTo, splitReferencesHeader(parsed.references));
     const participantAddress = parsed.from?.address || email.from;
     const normalizedSender = normalizeMailboxAddress(participantAddress);
-    let resolvedThreadId = receipt?.threadId ?? null;
+    let resolvedThreadId = claim.routingResolved ? claim.threadId : null;
     if (!resolvedThreadId && candidates.length > 0) {
-      const candidateThreadId = await resolveThreadCandidates(db, mailbox.id, candidates);
+      // The mailbox-local routing map is authoritative for recently committed
+      // ingress even while its D1 projection is catching up; D1 remains the
+      // global/legacy fallback.
+      const candidateThreadId =
+        this.resolveLocalRoutingCandidates(candidates) ??
+        (await resolveThreadCandidates(db, mailbox.id, candidates));
       if (candidateThreadId) {
         // Unsigned RFC references are untrusted hints only. When they resolve an
         // existing thread, the message is only appended to that thread if the
@@ -148,7 +435,10 @@ export class EmailAgent extends Agent<Env> {
         }
       }
     }
-    resolvedThreadId = resolvedThreadId ?? crypto.randomUUID();
+    // The random UUID was allocated atomically with the local dedupe receipt;
+    // every duplicate/retry reuses it rather than generating another thread.
+    resolvedThreadId = resolvedThreadId ?? claim.threadId;
+    this.setResolvedThread(dedupeKey, claim.claimToken, resolvedThreadId);
 
     // Create a D1 thread directory row when the thread is new.
     const subject = normalizeSubject(parsed.subject || "No subject");
@@ -203,6 +493,8 @@ export class EmailAgent extends Agent<Env> {
       ...toRecipients(parsed.to, "to"),
       ...toRecipients(parsed.cc, "cc"),
     ];
+    this.recordPendingDispatch({ dedupeKey, objectKey, threadId: resolvedThreadId });
+
     const inboxDraft: InboundDraft = {
       dedupeKey,
       objectKey,
@@ -237,12 +529,19 @@ export class EmailAgent extends Agent<Env> {
         resolvedThreadId,
       );
       await agent.ingestInbound(inboxDraft);
+      this.completeInboundReceipt({
+        dedupeKey,
+        claimToken: claim.claimToken,
+        threadId: resolvedThreadId,
+        routingKeys: providerMessageId ? [routingKey(providerMessageId)] : [],
+      });
       await db
         .update(inboundObjects)
         .set({ processingState: INBOUND_COMPLETE, updatedAt: now })
         .where(eq(inboundObjects.objectKey, objectKey));
     } catch (error) {
       const message = error instanceof Error ? error.message : "Ingestion failed";
+      this.failInboundReceipt(dedupeKey, claim.claimToken, message.slice(0, 500));
       await db
         .update(inboundObjects)
         .set({ lastError: message.slice(0, 500), updatedAt: now })
@@ -265,6 +564,7 @@ export class EmailAgent extends Agent<Env> {
     complete: boolean;
     messageId: string | null;
   }> {
+    this.ensureSchema();
     const db = drizzle(this.env.DB);
     const [receipt] = await db
       .select({ dedupeKey: inboundObjects.dedupeKey, mailboxId: inboundObjects.mailboxId, threadId: inboundObjects.threadId, processingState: inboundObjects.processingState })
@@ -327,11 +627,18 @@ export class EmailAgent extends Agent<Env> {
         receipt.threadId || input.threadId,
       );
       const result = await agent.ingestInbound(draft);
+      const resolvedThreadId = receipt.threadId || input.threadId;
+      this.recordRecoveredComplete({
+        dedupeKey,
+        objectKey,
+        threadId: resolvedThreadId,
+        providerMessageId,
+      });
       await db
         .update(inboundObjects)
         .set({
           processingState: "complete",
-          threadId: receipt.threadId || input.threadId,
+          threadId: resolvedThreadId,
           dedupeKey,
           objectKey,
           orphanState: null,

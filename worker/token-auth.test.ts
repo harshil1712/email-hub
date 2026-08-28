@@ -14,6 +14,7 @@ import {
   mailboxBoundaryConditions,
   productDomainBoundaryConditions,
   tokenBoundaryConditions,
+  tokenBoundaryIsConsistent,
   type AuthContext,
 } from "./token-auth";
 
@@ -72,6 +73,7 @@ describe("resolveTokenRow", () => {
     scopesJson: '["threads:read","send:approve"]',
     productDomainId: "support",
     mailboxId: null,
+    boundaryScope: "product_domain",
   };
 
   it("rejects a row with a mismatched hash (invalid token)", async () => {
@@ -121,6 +123,28 @@ describe("resolveTokenRow", () => {
     );
     expect(outcome.ok).toBe(false);
     if (!outcome.ok) expect(outcome.failure).toBe("expired");
+  });
+
+  it("rejects a scoped token whose referenced boundary was deleted", async () => {
+    const secret = generateTokenSecret();
+    const outcome = await resolveTokenRow(
+      {
+        ...row,
+        tokenHash: await hashSecret(secret),
+        productDomainId: null,
+        mailboxId: null,
+      },
+      secret,
+      1_000_000,
+    );
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) expect(outcome.failure).toBe("invalid-token");
+  });
+
+  it("accepts null boundary IDs only for an explicitly global token", () => {
+    expect(tokenBoundaryIsConsistent("global", { productDomainId: null, mailboxId: null })).toBe(true);
+    expect(tokenBoundaryIsConsistent("product_domain", { productDomainId: null, mailboxId: null })).toBe(false);
+    expect(tokenBoundaryIsConsistent("mailbox", { productDomainId: null, mailboxId: null })).toBe(false);
   });
 
   it("rejects a missing row", async () => {

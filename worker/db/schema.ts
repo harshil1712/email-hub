@@ -303,6 +303,11 @@ export const apiTokens = sqliteTable(
     scopesJson: text("scopes_json").notNull(),
     productDomainId: text("product_domain_id").references(() => productDomains.id, { onDelete: "set null" }),
     mailboxId: text("mailbox_id").references(() => mailboxes.id, { onDelete: "set null" }),
+    // Records whether null boundary IDs mean "workspace-global" or whether a
+    // previously scoped boundary was deleted. Authorization validates this
+    // discriminator and fails closed instead of interpreting every null/null
+    // pair as a global grant.
+    boundaryScope: text("boundary_scope").notNull().default("global"),
     tokenHash: text("token_hash").notNull(),
     prefix: text("prefix").notNull(),
     status: text("status").notNull().default("active"),

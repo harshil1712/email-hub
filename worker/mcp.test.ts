@@ -89,7 +89,7 @@ describe("MCP server protocol", () => {
     });
     d1 = await mf.getD1Database("DB");
     await d1.exec(
-      "CREATE TABLE api_tokens (id TEXT PRIMARY KEY, name TEXT NOT NULL, actor_subject TEXT NOT NULL, actor_email TEXT NOT NULL, scopes_json TEXT NOT NULL, product_domain_id TEXT, mailbox_id TEXT, token_hash TEXT NOT NULL, prefix TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active', expires_at INTEGER, last_used_at INTEGER, created_by_subject TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);",
+      "CREATE TABLE api_tokens (id TEXT PRIMARY KEY, name TEXT NOT NULL, actor_subject TEXT NOT NULL, actor_email TEXT NOT NULL, scopes_json TEXT NOT NULL, product_domain_id TEXT, mailbox_id TEXT, boundary_scope TEXT NOT NULL DEFAULT 'global', token_hash TEXT NOT NULL, prefix TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active', expires_at INTEGER, last_used_at INTEGER, created_by_subject TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);",
     );
     db = drizzle(d1);
 
@@ -125,6 +125,7 @@ describe("MCP server protocol", () => {
         scopesJson: r.scopesJson,
         productDomainId: null,
         mailboxId: null,
+        boundaryScope: "global",
         tokenHash: r.tokenHash,
         prefix: r.prefix,
         status: "active",

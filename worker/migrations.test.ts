@@ -118,6 +118,54 @@ describe("D1 migration 0008 (thread status views)", () => {
   });
 });
 
+describe("D1 migration 0009 (API-token boundary safety)", () => {
+  const sql = () => readFileSync(join(migrationsDir, "0009_api_token_boundary_safety.sql"), "utf8");
+
+  it("backfills an immutable boundary discriminator and installs revocation triggers", () => {
+    const s = sql();
+    expect(s).toMatch(/ADD COLUMN boundary_scope TEXT NOT NULL DEFAULT 'global'/);
+    expect(s).toMatch(/WHEN mailbox_id IS NOT NULL THEN 'mailbox'/);
+    expect(s).toMatch(/WHEN product_domain_id IS NOT NULL THEN 'product_domain'/);
+    expect(s).toMatch(/revoke_api_tokens_before_mailbox_delete/);
+    expect(s).toMatch(/revoke_api_tokens_before_product_domain_delete/);
+  });
+
+  it("revokes scoped tokens before a deleted boundary can be cleared", () => {
+    const db = databaseBeforeCleanup();
+    db.exec(readFileSync(join(migrationsDir, "0007_remove_template_seed.sql"), "utf8"));
+    db.exec(readFileSync(join(migrationsDir, "0008_thread_status_views.sql"), "utf8"));
+    db.exec(sql());
+    db.exec(`
+      INSERT INTO product_domains (id, name, color, created_at, updated_at)
+      VALUES ('pd-safe', 'Safe', '#112233', unixepoch(), unixepoch());
+      INSERT INTO mailboxes (id, address, name, color, product_domain_id, created_at, updated_at)
+      VALUES ('mb-safe', 'safe@example.com', 'Safe', '#112233', 'pd-safe', unixepoch(), unixepoch());
+      INSERT INTO api_tokens (
+        id, name, actor_subject, actor_email, scopes_json, product_domain_id,
+        mailbox_id, boundary_scope, token_hash, prefix, status,
+        created_by_subject, created_at, updated_at
+      ) VALUES
+        ('tok-domain', 'domain', 'actor', 'actor@example.com', '["threads:read"]',
+         'pd-safe', NULL, 'product_domain', 'hash-domain', 'eh_domain', 'active',
+         'actor', unixepoch(), unixepoch()),
+        ('tok-mailbox', 'mailbox', 'actor', 'actor@example.com', '["threads:read"]',
+         'pd-safe', 'mb-safe', 'mailbox', 'hash-mailbox', 'eh_mailbox', 'active',
+         'actor', unixepoch(), unixepoch());
+      DELETE FROM mailboxes WHERE id = 'mb-safe';
+    `);
+
+    expect(
+      db.prepare("SELECT status, mailbox_id, boundary_scope FROM api_tokens WHERE id = 'tok-mailbox'").get(),
+    ).toEqual({ status: "revoked", mailbox_id: null, boundary_scope: "mailbox" });
+
+    db.exec("DELETE FROM product_domains WHERE id = 'pd-safe'");
+    expect(
+      db.prepare("SELECT status, product_domain_id, boundary_scope FROM api_tokens WHERE id = 'tok-domain'").get(),
+    ).toEqual({ status: "revoked", product_domain_id: null, boundary_scope: "product_domain" });
+    db.close();
+  });
+});
+
 const migrationNames = [
   "0001_initial.sql",
   "0002_audit_events.sql",

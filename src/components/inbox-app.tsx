@@ -364,7 +364,7 @@ export function InboxApp({ view: viewProp, selectedThreadId }: InboxAppProps) {
     const idempotencyKey = replyKey.current ?? crypto.randomUUID();
     replyKey.current = idempotencyKey;
     try {
-      const result = await api<SendIntentResult>(`/api/threads/${detail.id}/send`, {
+      await api<SendIntentResult>(`/api/threads/${detail.id}/send`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
@@ -379,31 +379,40 @@ export function InboxApp({ view: viewProp, selectedThreadId }: InboxAppProps) {
             .map((a) => a.handle),
         } satisfies ReplyInput),
       });
-      setReply("");
-      setReplyAttachments([]);
-      setReplyOpen(false);
-      replyKey.current = null;
-      setNotice("Reply sent");
+    } catch (error) {
+      // 503 means the provider acceptance is uncertain: surface an explicit
+      // "do not send again automatically" message and do NOT auto-retry.
+      setNotice(error instanceof Error ? error.message : "Unable to send reply");
+      setSending(false);
+      return;
+    }
+
+    // Provider acceptance is authoritative. Clear the editor/idempotency key
+    // immediately and never turn a later read-model refresh failure into a send
+    // failure that could encourage a duplicate retry.
+    setReply("");
+    setReplyAttachments([]);
+    setReplyOpen(false);
+    replyKey.current = null;
+    setNotice("Reply sent");
+    try {
       const updatedThread = await api<ThreadDetail>(`/api/threads/${detail.id}`);
       setDetail(updatedThread);
       setDeliveryError(false);
       setExpandedMessages(
         Object.fromEntries(updatedThread.messages.map((message, index) => [message.id, index === updatedThread.messages.length - 1])),
       );
-      // Refreshed independently so a delivery refresh failure never makes the
-      // accepted send look failed; it only surfaces the unavailable note.
-      void api<DeliveryStatusResponse>(`/api/threads/${detail.id}/deliveries`)
-        .then((deliveryStatus) => setDeliveries(deliveryStatus))
-        .catch(() => setDeliveryError(true));
-      void refreshCountsAndList();
-    } catch (error) {
-      // 503 means the provider acceptance is uncertain: surface an explicit
-      // "do not send again automatically" message and do NOT auto-retry.
-      const message = error instanceof Error ? error.message : "Unable to send reply";
-      setNotice(message);
-    } finally {
-      setSending(false);
+    } catch {
+      setNotice("Reply sent, but the conversation could not be refreshed. Reload to see it.");
     }
+    // These read-model refreshes are best effort after an accepted send.
+    void api<DeliveryStatusResponse>(`/api/threads/${detail.id}/deliveries`)
+      .then((deliveryStatus) => setDeliveries(deliveryStatus))
+      .catch(() => setDeliveryError(true));
+    void refreshCountsAndList().catch(() => {
+      setNotice("Reply sent, but the inbox could not be refreshed. Reload to see it.");
+    });
+    setSending(false);
   }
 
   function composeChanged(): void {
@@ -425,8 +434,9 @@ export function InboxApp({ view: viewProp, selectedThreadId }: InboxAppProps) {
     composeKey.current = idempotencyKey;
     setComposeSending(true);
     setComposeNotice(null);
+    let result: ComposeResult;
     try {
-      const result = await api<ComposeResult>("/api/compose", {
+      result = await api<ComposeResult>("/api/compose", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
@@ -442,32 +452,45 @@ export function InboxApp({ view: viewProp, selectedThreadId }: InboxAppProps) {
             .map((a) => a.handle),
         } satisfies ComposeInput),
       });
-      setComposeOpen(false);
-      setComposeTo("");
-      setComposeSubject("");
-      setComposeBody("");
-      setComposeAttachments([]);
-      composeKey.current = null;
-      const listParams = new URLSearchParams({ view });
-      if (productDomain !== "all") listParams.set("productDomain", productDomain);
-      const countParams = new URLSearchParams();
-      if (productDomain !== "all") countParams.set("productDomain", productDomain);
+    } catch (error) {
+      setComposeNotice(error instanceof Error ? error.message : "Unable to send email");
+      setComposeSending(false);
+      return;
+    }
+
+    // The email is accepted. Post-send list refresh and navigation are reads;
+    // neither is allowed to relabel this successful send as failed.
+    setComposeOpen(false);
+    setComposeTo("");
+    setComposeSubject("");
+    setComposeBody("");
+    setComposeAttachments([]);
+    composeKey.current = null;
+    setNotice("Email sent");
+    const listParams = new URLSearchParams({ view });
+    if (productDomain !== "all") listParams.set("productDomain", productDomain);
+    const countParams = new URLSearchParams();
+    if (productDomain !== "all") countParams.set("productDomain", productDomain);
+    try {
       const [threadRows, countRows] = await Promise.all([
         api<ThreadSummary[]>(`/api/threads?${listParams.toString()}`),
         api<ThreadCounts>(`/api/threads/counts${countParams.toString() ? `?${countParams}` : ""}`),
       ]);
       setThreads(threadRows);
       setCounts(countRows);
+    } catch {
+      setNotice("Email sent, but the inbox could not be refreshed. Reload to see it.");
+    }
+    try {
       await navigate({
         to: "/thread/$threadId",
         params: { threadId: result.threadId },
         search: { view },
       });
-    } catch (error) {
-      setComposeNotice(error instanceof Error ? error.message : "Unable to send email");
-    } finally {
-      setComposeSending(false);
+    } catch {
+      setNotice("Email sent, but its conversation could not be opened. Reload to see it.");
     }
+    setComposeSending(false);
   }
 
   function createAttachmentFormData(file: File): FormData {

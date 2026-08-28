@@ -22,6 +22,30 @@ export const TOKEN_SECRET_BYTES = 24;
 /** First 12 chars of the encoded secret used as a non-secret lookup hint. */
 export const TOKEN_PREFIX_LENGTH = 12;
 
+export type TokenBoundaryScope = "global" | "product_domain" | "mailbox";
+
+/**
+ * Validates the issuance-time boundary discriminator against the surviving
+ * foreign-key values. A scoped token whose configuration row was deleted must
+ * fail closed; null IDs mean global access only when the token was explicitly
+ * minted as global.
+ */
+export function tokenBoundaryIsConsistent(
+  scope: string,
+  boundary: AuthBoundary,
+): scope is TokenBoundaryScope {
+  switch (scope) {
+    case "global":
+      return boundary.productDomainId === null && boundary.mailboxId === null;
+    case "product_domain":
+      return boundary.productDomainId !== null && boundary.mailboxId === null;
+    case "mailbox":
+      return boundary.mailboxId !== null;
+    default:
+      return false;
+  }
+}
+
 /** The verified caller context derived from Access (full scope) or a token. */
 export interface AuthContext {
   identity: AccessIdentity;
@@ -102,6 +126,7 @@ export async function resolveTokenRow(
     scopesJson: string;
     productDomainId: string | null;
     mailboxId: string | null;
+    boundaryScope: string;
   } | null | undefined,
   presentedSecret: string,
   now: number,
@@ -119,13 +144,17 @@ export async function resolveTokenRow(
     }
     return { ok: false, status: 403, message: "Token expired", failure: "expired" };
   }
+  const boundary = { productDomainId: row.productDomainId, mailboxId: row.mailboxId };
+  if (!tokenBoundaryIsConsistent(row.boundaryScope, boundary)) {
+    return { ok: false, status: 401, message: "Invalid token", failure: "invalid-token" };
+  }
   return {
     ok: true,
     auth: {
       identity: { subject: row.actorSubject, email: row.actorEmail },
       kind: "token",
       scopes: parseScopes(row.scopesJson),
-      boundary: { productDomainId: row.productDomainId, mailboxId: row.mailboxId },
+      boundary,
       expiresAt: row.expiresAt ? Math.floor(row.expiresAt.getTime() / 1000) : null,
     },
   };
@@ -156,6 +185,7 @@ export async function authenticateToken(
       scopesJson: apiTokens.scopesJson,
       productDomainId: apiTokens.productDomainId,
       mailboxId: apiTokens.mailboxId,
+      boundaryScope: apiTokens.boundaryScope,
       id: apiTokens.id,
     })
     .from(apiTokens)

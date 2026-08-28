@@ -143,6 +143,11 @@ export function createTokenAdminRouter() {
     );
     const expiresAt = new Date(childExpiryEpoch * 1000);
     const scopes: ApiScope[] = Array.from(new Set(input.scopes));
+    const boundaryScope = boundary.mailboxId
+      ? "mailbox"
+      : boundary.productDomainId
+        ? "product_domain"
+        : "global";
 
     await db
       .insert(apiTokens)
@@ -154,6 +159,7 @@ export function createTokenAdminRouter() {
         scopesJson: serializeScopes(scopes),
         productDomainId: boundary.productDomainId,
         mailboxId: boundary.mailboxId,
+        boundaryScope,
         tokenHash,
         prefix: secretPrefix(secret),
         status: "active",

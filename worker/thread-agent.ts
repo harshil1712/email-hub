@@ -1206,6 +1206,10 @@ export class ThreadAgent extends Agent<Env> {
           participantAddress: input.senderIdentity,
         });
       }
+      const identity = this.getThreadState();
+      if (!identity || identity.mailbox_id !== input.mailboxId) {
+        throw new Error("Thread identity conflict");
+      }
 
       const boundedHtml = input.html ? input.html.slice(0, MAX_NORMALIZED_HTML) : null;
       const sanitized = boundedHtml ? sanitizeInboundHtml(boundedHtml) : null;
@@ -1986,6 +1990,13 @@ export class ThreadAgent extends Agent<Env> {
     const effectiveSerialized = legacyTextOnly ? serializedTextOnly : serialized;
     const effectivePayloadHash = legacyTextOnly ? payloadHashTextOnly : payloadHash;
     const objectKey = await this.writePayloadSnapshot(state.mailbox_id, effectivePayloadHash, effectiveSerialized);
+
+    // Validate and load every immutable attachment before claiming the intent
+    // as submitting. A missing/corrupt R2 object is a preflight failure: Email
+    // Service has not been called, so the intent must not be stranded in an
+    // uncertain/submitting state.
+    const bytesByObjectKey = await this.prepareOutboundAttachmentBytes(payload.attachments);
+
     let intentId = existing?.id ?? "";
     let revalidatedState = state;
     this.ctx.storage.transactionSync(() => {
@@ -2042,17 +2053,17 @@ export class ThreadAgent extends Agent<Env> {
           intentId,
         );
       }
+
+      // The canonical transition, monotonic sequence bump, and outbox insert are
+      // one SQLite transaction. A crash can therefore never leave `submitting`
+      // without a distinct projection that reconciliation can discover.
+      this.ctx.storage.sql.exec(
+        `UPDATE thread_state SET projection_sequence = projection_sequence + 1 WHERE thread_id = ?`,
+        this.name,
+      );
+      const submittingIntent = this.getSendIntent(input.idempotencyKey);
+      if (submittingIntent) this.enqueueSendIntentProjection(submittingIntent);
     });
-
-    // Project the `submitting` state before the external call so a stuck
-    // submitting intent is visible to operators in D1 without waking the Agent.
-    const submittingIntent = this.getSendIntent(input.idempotencyKey);
-    if (submittingIntent) {
-      this.enqueueSendIntentProjection(submittingIntent);
-    }
-
-    // Read exact R2 bytes (with checksum verification) before the external send.
-    const bytesByObjectKey = await this.prepareOutboundAttachmentBytes(payload.attachments);
 
     // External send. Any exception after this begins is treated as uncertain.
     let sent: { messageId: string };
@@ -2560,6 +2571,11 @@ export class ThreadAgent extends Agent<Env> {
     const legacyTextOnly = !payloadHasHtml(payload);
     const subject = intent.subject;
 
+    // Validate and load immutable attachment bytes before changing canonical
+    // intent state. If preflight fails, this prepared intent remains approved
+    // and no provider call has started.
+    const bytesByObjectKey = await this.prepareOutboundAttachmentBytes(payload.attachments);
+
     // Re-validate the approved context (content revision + latest message) right
     // before the external call, then transition approved -> submitting.
     this.ctx.storage.transactionSync(() => {
@@ -2568,12 +2584,13 @@ export class ThreadAgent extends Agent<Env> {
         `UPDATE send_intents SET state = 'submitting', attempt_count = attempt_count + 1, last_error_category = NULL, updated_at = unixepoch() WHERE id = ?`,
         intent.id,
       );
+      this.ctx.storage.sql.exec(
+        `UPDATE thread_state SET projection_sequence = projection_sequence + 1 WHERE thread_id = ?`,
+        this.name,
+      );
+      const submittingIntent = this.getSendIntent(intent.idempotency_key);
+      if (submittingIntent) this.enqueueSendIntentProjection(submittingIntent);
     });
-    const submittingIntent = this.getSendIntent(intent.idempotency_key);
-    if (submittingIntent) this.enqueueSendIntentProjection(submittingIntent);
-
-    // Read exact R2 bytes (with checksum verification) before the external send.
-    const bytesByObjectKey = await this.prepareOutboundAttachmentBytes(payload.attachments);
 
     // External send. Any exception after this begins is treated as uncertain.
     let sent: { messageId: string };

@@ -110,4 +110,22 @@ describe("send-intent projection D1 upsert", () => {
     expect(sendIntentOutboxIdempotencyKey("t", "i", 3)).toBe(sendIntentOutboxIdempotencyKey("t", "i", 3));
     expect(sendIntentOutboxIdempotencyKey("t", "i", 3)).not.toBe(sendIntentOutboxIdempotencyKey("t", "i", 4));
   });
+
+  it("gives approved and submitting transitions distinct durable outbox rows", () => {
+    const db = new DatabaseSync(":memory:");
+    db.exec(`CREATE TABLE projection_outbox (
+      id TEXT PRIMARY KEY,
+      idempotency_key TEXT NOT NULL UNIQUE,
+      payload TEXT NOT NULL
+    )`);
+    const insert = db.prepare(
+      "INSERT INTO projection_outbox (id, idempotency_key, payload) VALUES (?, ?, ?)",
+    );
+    const approvedSequence = 12;
+    const submittingSequence = approvedSequence + 1;
+    insert.run("approved", sendIntentOutboxIdempotencyKey("t", "i", approvedSequence), "approved");
+    insert.run("submitting", sendIntentOutboxIdempotencyKey("t", "i", submittingSequence), "submitting");
+    expect(db.prepare("SELECT COUNT(*) AS count FROM projection_outbox").get()).toEqual({ count: 2 });
+    db.close();
+  });
 });
