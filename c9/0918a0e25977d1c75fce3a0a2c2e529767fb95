@@ -1,0 +1,21 @@
+package-lock.json
+  s_ebe5a23c6e9a5e::t_5482d9bf7b6604 12,14-15,19,1314-1343,1512-1516,3704-3709,4312-4323,4325-4327,4338,4381-4383,5743,8423
+package.json
+  s_ebe5a23c6e9a5e::t_32c76b5dc654d0 40,42-43,47
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.10",
+  "base_commit_sha": "c90918a0e25977d1c75fce3a0a2c2e529767fb95",
+  "prompts": {},
+  "sessions": {
+    "s_ebe5a23c6e9a5e": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a0452b-9b3a-7922-aa0a-7838aa24bf0e",
+        "model": "gpt-5.6-sol"
+      },
+      "human_author": "Harshil Agrawal <harshil@cloudflare.com>"
+    }
+  }
+}
