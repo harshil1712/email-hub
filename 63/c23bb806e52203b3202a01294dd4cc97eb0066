@@ -1,0 +1,29 @@
+package-lock.json
+  s_ebe5a23c6e9a5e::t_d25cebd648f39e 37,3716,3726,3739,7008-7010
+worker/token-auth.test.ts
+  s_dd353d658528f1::t_a60039b2108934 17,76,128-149
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.10",
+  "base_commit_sha": "63c23bb806e52203b3202a01294dd4cc97eb0066",
+  "prompts": {},
+  "sessions": {
+    "s_dd353d658528f1": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a04534-eebc-7d87-83f6-cd674f50721d",
+        "model": "gpt-5.6-sol"
+      },
+      "human_author": "Harshil Agrawal <harshil@cloudflare.com>"
+    },
+    "s_ebe5a23c6e9a5e": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a0452b-9b3a-7922-aa0a-7838aa24bf0e",
+        "model": "gpt-5.6-sol"
+      },
+      "human_author": "Harshil Agrawal <harshil@cloudflare.com>"
+    }
+  }
+}
