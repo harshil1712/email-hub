@@ -68,8 +68,9 @@ export type ApiAuthOutcome =
 
 /**
  * One-shot in-isolate capability used by the MCP host to call the same Hono
- * business API after the OAuth provider has already authenticated the request.
- * External requests cannot enter this WeakMap or manufacture the capability.
+ * business API after the Worker validates the Access assertion injected by
+ * Managed OAuth. External requests cannot enter this WeakMap or manufacture
+ * the capability.
  */
 const trustedInternalAuth = new WeakMap<Request, AuthContext>();
 

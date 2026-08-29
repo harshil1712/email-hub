@@ -16,12 +16,7 @@
       "/health",
       "/health/*",
       "/agents/*",
-      "/mcp",
-      "/mcp/*",
-      "/authorize",
-      "/callback",
-      "/oauth/*",
-      "/.well-known/*"
+      "/mcp"
     ]
   },
   "vars": {
@@ -33,21 +28,9 @@
       "EMAIL_SECRET",
       "AUTH_MODE",
       "ACCESS_TEAM_DOMAIN",
-      "ACCESS_AUD",
-      "MCP_SERVER_URL",
-      "ACCESS_CLIENT_ID",
-      "ACCESS_CLIENT_SECRET",
-      "ACCESS_TOKEN_URL",
-      "ACCESS_AUTHORIZATION_URL",
-      "ACCESS_JWKS_URL",
-      "COOKIE_ENCRYPTION_KEY"
+      "ACCESS_AUD"
     ]
   },
-  "kv_namespaces": [
-    {
-      "binding": "OAUTH_KV"
-    }
-  ],
   "ai": {
     "binding": "AI"
   },

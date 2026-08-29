@@ -1,8 +1,9 @@
 import type { Executor } from "@cloudflare/codemode";
 import { describe, expect, it } from "vitest";
 
+import type { AccessVerifier } from "./auth";
 import { authenticateApiRequest, type AuthContext } from "./token-auth";
-import { handleMcpRequest, internalFetch, type McpAccessProps } from "./mcp";
+import { handleMcpRequest, internalFetch, MCP_SCOPES } from "./mcp";
 
 type ResolvedProvider = {
   name: string;
@@ -21,14 +22,16 @@ function mcpRequest(
   params: Record<string, unknown> = {},
   id = 1,
   modern = true,
+  withAccessAssertion = true,
 ) {
   const headers: Record<string, string> = {
     "content-type": "application/json",
     accept: "application/json, text/event-stream",
     host: "localhost",
     origin: "http://localhost",
-    authorization: "Bearer oauth-provider-token",
+    authorization: "Bearer managed-oauth-token",
   };
+  if (withAccessAssertion) headers["cf-access-jwt-assertion"] = "signed-access-jwt";
   if (modern) {
     headers["mcp-protocol-version"] = PROTOCOL_VERSION;
     headers["mcp-method"] = method;
@@ -65,20 +68,20 @@ const fakeExecutor: Executor = {
   },
 };
 
-const readProps: McpAccessProps = {
-  subject: "access-user",
-  email: "user@example.com",
-  name: "Access User",
-  scopes: ["threads:read"],
+const accessIdentity = { subject: "access-user", email: "user@example.com" };
+const accessVerifier: AccessVerifier = {
+  async verify() {
+    return accessIdentity;
+  },
 };
-const allProps: McpAccessProps = {
-  ...readProps,
-  scopes: ["threads:read", "threads:write", "draft:create", "send:approve"],
-};
-const env = { AUTH_MODE: "off" } as unknown as Env;
+const env = {
+  AUTH_MODE: "access",
+  ACCESS_TEAM_DOMAIN: "https://team.cloudflareaccess.com",
+  ACCESS_AUD: "email-hub-audience",
+} as unknown as Env;
 
-function context(props?: unknown): ExecutionContext {
-  return { props } as unknown as ExecutionContext;
+function context(): ExecutionContext {
+  return {} as ExecutionContext;
 }
 
 describe("MCP 2026-07-28 Code Mode server", () => {
@@ -93,18 +96,32 @@ describe("MCP 2026-07-28 Code Mode server", () => {
     },
   };
 
-  const handle = (request: Request, props: unknown = readProps) => handleMcpRequest(
+  const handle = (request: Request) => handleMcpRequest(
     request,
     env,
-    context(props),
+    context(),
     stubApp,
-    { executor: fakeExecutor },
+    { executor: fakeExecutor, accessVerifier },
   );
 
-  it("fails closed without OAuth-provider identity props", async () => {
-    const response = await handle(mcpRequest("tools/list"), null);
+  it("fails closed without the Access assertion even when a bearer token is present", async () => {
+    const response = await handle(mcpRequest("tools/list", {}, 1, true, false));
     expect(response.status).toBe(401);
-    expect(await response.text()).not.toContain("oauth-provider-token");
+    expect(await response.text()).not.toContain("managed-oauth-token");
+  });
+
+  it("rejects an invalid Access assertion before protocol handling", async () => {
+    const response = await handleMcpRequest(
+      mcpRequest("tools/list"),
+      env,
+      context(),
+      stubApp,
+      {
+        executor: fakeExecutor,
+        accessVerifier: { verify: async () => { throw new Error("invalid"); } },
+      },
+    );
+    expect(response.status).toBe(403);
   });
 
   it("supports stateless server/discover without initialize", async () => {
@@ -128,7 +145,7 @@ describe("MCP 2026-07-28 Code Mode server", () => {
     expect((await parseResponse(response)).error).toBeTruthy();
   });
 
-  it("exposes only scoped Code Mode operations", async () => {
+  it("exposes the MCP operation set to an Access-authorized workspace user", async () => {
     const response = await handle(mcpRequest("tools/list"));
     const message = await parseResponse(response);
     const result = message.result as {
@@ -138,17 +155,17 @@ describe("MCP 2026-07-28 Code Mode server", () => {
       ttlMs: number;
     };
     expect(result).toMatchObject({ resultType: "complete", cacheScope: "private", ttlMs: 0 });
-    expect(result.tools.map((entry) => entry.name)).toEqual(["code"]);
+    expect(result.tools.map((entry) => entry.name)).toEqual(["code", "email.confirm_send"]);
     const description = result.tools[0].description ?? "";
     expect(description).toContain("listProductDomains");
     expect(description).toContain("readThread");
-    expect(description).not.toContain("markRead");
-    expect(description).not.toContain("draftReply");
-    expect(description).not.toContain("prepareReply");
+    expect(description).toContain("markRead");
+    expect(description).toContain("draftReply");
+    expect(description).toContain("prepareReply");
   });
 
   it("keeps destructive sending outside Code Mode", async () => {
-    const response = await handle(mcpRequest("tools/list"), allProps);
+    const response = await handle(mcpRequest("tools/list"));
     const message = await parseResponse(response);
     const result = message.result as {
       tools: Array<{ name: string; description?: string; annotations?: Record<string, boolean> }>;
@@ -162,19 +179,19 @@ describe("MCP 2026-07-28 Code Mode server", () => {
     });
   });
 
-  it("keeps the OAuth token out of generated code and propagates trusted identity internally", async () => {
+  it("keeps the Managed OAuth token out of generated code and propagates trusted identity internally", async () => {
     const before = stubApp.seenAuth.length;
     const response = await handle(mcpRequest("tools/call", {
       name: "code",
       arguments: { code: "return await codemode.listProductDomains({});" },
-    }, 2), allProps);
+    }, 2));
     expect(response.status).toBe(200);
     expect((await parseResponse(response)).error).toBeUndefined();
     expect(stubApp.seenAuthorization.slice(before)).toEqual([null]);
     expect(stubApp.seenAuth.slice(before)).toEqual([expect.objectContaining({
       kind: "mcp",
-      identity: { subject: allProps.subject, email: allProps.email },
-      scopes: allProps.scopes,
+      identity: accessIdentity,
+      scopes: [...MCP_SCOPES],
     })]);
   });
 });

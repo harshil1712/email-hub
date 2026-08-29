@@ -79,10 +79,9 @@ Workers AI uses a remote binding in local development. If Wrangler finds multipl
 EMAIL_SECRET=replace-with-a-long-random-value
 ```
 
-Copy `.env.example` to `.env` and fill in the values. For browser/API work,
-locally only `EMAIL_SECRET` and `AUTH_MODE=local` are needed. Local MCP testing
-still requires the Access for SaaS OAuth values because MCP has no local auth
-bypass. `.env` is git-ignored and must never be committed.
+Copy `.env.example` to `.env` and fill in the values. Locally only
+`EMAIL_SECRET` and `AUTH_MODE=local` are needed; the loopback-only local identity
+also covers MCP development. `.env` is git-ignored and must never be committed.
 
 ```dotenv
 EMAIL_SECRET=replace-with-a-long-random-value
@@ -258,32 +257,31 @@ handshake, protocol session, `McpAgent`, or SDK v1 fallback. Legacy 2025-style
 requests are rejected; modern clients start with `server/discover`. `/mcp` is
 served before static assets (`run_worker_first`).
 
-MCP authentication and authorization use Cloudflare Access for SaaS through the
-Workers OAuth Provider. A client discovers RFC 9728 protected-resource metadata,
-uses OAuth 2.1 Authorization Code + S256 PKCE, displays the local consent page,
-and redirects the user to Access. Access policy determines who may sign in.
-After the callback verifies the Access ID token's signature, issuer, audience,
-expiry, subject, and email, the Worker issues a resource-bound MCP access token.
-Tokens last one hour and do not receive local refresh tokens, ensuring that a
-new Access policy check occurs regularly instead of allowing a local grant to
-outlive an upstream identity or group-membership revocation.
+MCP authentication uses **Cloudflare Access Managed OAuth** on the same
+self-hosted Access application as the browser. Access publishes OAuth discovery,
+performs the authorization flow, enforces the application policy, and resolves
+the client's opaque bearer token at the edge. It then injects a signed
+`Cf-Access-Jwt-Assertion`; the Worker validates that assertion's issuer,
+audience, signature, expiry, subject, and email before any MCP protocol handling.
+There is no application-managed OAuth server, callback, client secret, consent
+state, token store, or separate Access for SaaS application.
 
-MCP does **not** accept `eh_` API tokens or browser Access headers. The OAuth
-provider validates each MCP bearer token before protocol handling. The granted
-OAuth scopes determine the generated Code Mode API; all MCP identities have the
-shared workspace boundary. The OAuth token is never logged, returned by a tool,
-forwarded into Hono, or exposed to generated code. An in-isolate one-shot
-capability carries the already-verified identity to the Hono business API, which
-rechecks scopes and resource ownership without introducing another credential.
+MCP does **not** accept `eh_` API tokens. Every Access-authorized MCP identity
+receives the same shared-workspace MCP operation set as an Access-authorized
+browser user. The opaque Managed OAuth token is never logged, returned by a
+tool, forwarded into Hono, or exposed to generated code. An in-isolate one-shot
+capability carries the verified identity to the Hono business API, which
+rechecks operation permissions and resource ownership without introducing
+another credential.
 
 The server intentionally exposes a small surface:
 
-| Tool | Scope | Effect |
-| --- | --- | --- |
-| `code` | At least one granted OAuth operation scope | Run isolated JavaScript against only the typed operations allowed by the grant |
-| `email.confirm_send` | `send:approve` | **Send** one previously prepared immutable intent (destructive, separate approval step) |
+| Tool | Effect |
+| --- | --- |
+| `code` | Run isolated JavaScript against the typed Email Hub operations |
+| `email.confirm_send` | **Send** one previously prepared immutable intent (destructive, separate approval step) |
 
-The `code` tool provides scoped `codemode.*` operations for listing Product/
+The `code` tool provides `codemode.*` operations for listing Product/
 Domains, mailboxes and threads; metadata search; bounded thread reads; marking
 read/unread; ephemeral AI drafts; and preparing immutable replies. Code runs in
 a dynamically loaded isolated Worker with no direct credentials or network
@@ -350,41 +348,24 @@ drafts are never persisted; there is no autonomous sending.
 7. Set the `AUTH_MODE` secret to `access` with `npx wrangler secret put AUTH_MODE`.
 8. Add a custom domain, protect the browser/API routes with Cloudflare Access,
    and keep `workers_dev` and preview URLs disabled.
-9. Set the `ACCESS_TEAM_DOMAIN` and `ACCESS_AUD` secrets for the browser Access application.
-10. Configure the MCP-specific Access OAuth setup below.
+9. Set the `ACCESS_TEAM_DOMAIN` and `ACCESS_AUD` secrets for the Access application.
+10. Enable Managed OAuth on that Access application as described below.
 11. Set `SEND_ENABLED` to `true` only after authentication and routing are configured.
 
 ### MCP authentication with Cloudflare Access
 
-Create an **Access for SaaS OIDC application** for the MCP server. Its callback
-URL must be the MCP origin plus `/callback`, for example
-`https://mail.example.com/callback`. Apply the Access policy that identifies the
-workspace users allowed to connect, and include the `openid`, `email`, and
-`profile` claims.
+Use the existing self-hosted Access application that protects the Email Hub
+hostname. In **Zero Trust → Access controls → Applications**, edit the
+application, open **Advanced settings**, and enable **Managed OAuth**. Configure
+dynamic-client-registration redirect URI restrictions for the MCP clients you
+intend to use; do not enable unrestricted non-loopback redirect URIs.
 
-Configure the exact canonical MCP resource and the Access for SaaS values:
-
-```bash
-npx wrangler secret put MCP_SERVER_URL          # https://mail.example.com/mcp
-npx wrangler secret put ACCESS_CLIENT_ID
-npx wrangler secret put ACCESS_CLIENT_SECRET
-npx wrangler secret put ACCESS_TOKEN_URL
-npx wrangler secret put ACCESS_AUTHORIZATION_URL
-npx wrangler secret put ACCESS_JWKS_URL
-openssl rand -hex 32 | npx wrangler secret put COOKIE_ENCRYPTION_KEY
-```
-
-Provision the `OAUTH_KV` namespace declared in `wrangler.jsonc`. It stores OAuth
-clients, hashed tokens/codes, encrypted grant properties, and short-lived signed
-Access state. The provider supports current Client ID Metadata Documents and
-keeps `/oauth/register` only as a compatibility fallback for older clients.
-
-The MCP OAuth routes must reach the Worker without another Access application
-intercepting them: `/mcp`, `/authorize`, `/callback`, `/oauth/*`, and
-`/.well-known/*`. If the browser and MCP share a hostname, add more-specific
-Access bypass policies for only those paths. This does not make email public:
-`/mcp` remains protected by the Worker's OAuth provider and `/authorize`
-redirects approved requests to the Access for SaaS login and policy check.
+No MCP OAuth secrets, callback route, OAuth KV namespace, or separate Access for
+SaaS application are required. MCP clients connect only to the canonical URL,
+for example `https://mail.example.com/mcp`. Access handles OAuth discovery and
+tokens at the edge, while the Worker independently validates the signed Access
+JWT it receives. Keep `/mcp` covered by the Access application—do not add an
+Access bypass policy for it.
 
 ### Optional AI Search provisioning
 

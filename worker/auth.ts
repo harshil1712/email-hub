@@ -114,6 +114,7 @@ export function createAccessVerifier(
   return {
     async verify(token: string): Promise<AccessIdentity> {
       const { payload } = await jwtVerify(token, accessKeys, {
+        algorithms: ["RS256"],
         issuer: teamDomain,
         audience: config.audience,
       });

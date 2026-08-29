@@ -7,11 +7,12 @@ import { z } from "zod";
 
 import { EmailHubClient, EmailHubError } from "../src/lib/client";
 import type { ApiScope } from "../src/lib/token";
+import { authenticateRequest, resolveAuthConfig, type AccessVerifier } from "./auth";
 import {
   authorizeTrustedInternalRequest,
   type AuthContext,
 } from "./token-auth";
-import { grantHasScope, isKnownScope } from "./token-scopes";
+import { grantHasScope } from "./token-scopes";
 
 /** Stateless MCP 2026-07-28 server for Email Hub. */
 const SERVER_NAME = "Email Hub";
@@ -26,13 +27,6 @@ export const MCP_SCOPES = [
   "draft:create",
   "send:approve",
 ] as const satisfies readonly ApiScope[];
-
-export interface McpAccessProps extends Record<string, unknown> {
-  subject: string;
-  email: string;
-  name: string;
-  scopes: ApiScope[];
-}
 
 const mailboxSchema = z.object({
   id: z.string(), address: z.string(), name: z.string(), color: z.string(),
@@ -83,7 +77,10 @@ export type McpApp = {
   fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> | Response;
 };
 
-type McpRuntimeOptions = { executor?: Executor };
+type McpRuntimeOptions = {
+  executor?: Executor;
+  accessVerifier?: AccessVerifier;
+};
 
 /** Calls the same Hono API without an external self-fetch or service binding. */
 export function internalFetch(
@@ -305,22 +302,6 @@ function createEmailHubMcpServer(
   return server;
 }
 
-function parseAccessProps(value: unknown): McpAccessProps | null {
-  if (!value || typeof value !== "object") return null;
-  const props = value as Record<string, unknown>;
-  if (
-    typeof props.subject !== "string" || !props.subject || props.subject.length > 1_024 ||
-    typeof props.email !== "string" || !props.email || props.email.length > 320 ||
-    typeof props.name !== "string" || props.name.length > 256 ||
-    !Array.isArray(props.scopes)
-  ) return null;
-  const scopes = props.scopes.filter(
-    (scope): scope is ApiScope => typeof scope === "string" && isKnownScope(scope),
-  );
-  if (scopes.length !== props.scopes.length) return null;
-  return { subject: props.subject, email: props.email, name: props.name, scopes };
-}
-
 export async function handleMcpRequest(
   request: Request,
   env: Env,
@@ -328,19 +309,28 @@ export async function handleMcpRequest(
   app: McpApp,
   options: McpRuntimeOptions = {},
 ): Promise<Response> {
-  const props = parseAccessProps(
-    (ctx as ExecutionContext & { props?: unknown }).props,
+  // Cloudflare Access Managed OAuth resolves the client's opaque bearer token
+  // at the edge and injects a signed Access assertion. Validate that assertion
+  // exactly like the browser path; never trust the bearer token itself.
+  const access = await authenticateRequest(
+    resolveAuthConfig(env),
+    request,
+    options.accessVerifier,
   );
-  if (!props) {
-    return Response.json({ error: "Invalid MCP OAuth context" }, {
-      status: 401,
+  if (!access.ok) {
+    return Response.json({ error: access.message }, {
+      status: access.status,
       headers: { "Cache-Control": "no-store" },
     });
   }
   const auth: AuthContext = {
-    identity: { subject: props.subject, email: props.email },
+    identity: access.identity,
     kind: "mcp",
-    scopes: props.scopes,
+    // Managed OAuth is the transport for the same shared-workspace Access
+    // policy as the browser. It does not expose app-specific OAuth scopes to
+    // the origin, so Access-authorized MCP users receive the MCP operation set;
+    // provider submission still requires the separate destructive tool.
+    scopes: [...MCP_SCOPES],
     boundary: { productDomainId: null, mailboxId: null },
     expiresAt: null,
   };
@@ -361,7 +351,13 @@ export async function handleMcpRequest(
       route: MCP_ROUTE,
       legacy: "reject",
       responseMode: "auto",
-      authContext: { props },
+      authContext: {
+        props: {
+          subject: auth.identity.subject,
+          email: auth.identity.email,
+          scopes: auth.scopes,
+        },
+      },
     },
   );
   return handler(request, env, ctx);

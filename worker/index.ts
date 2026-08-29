@@ -20,11 +20,7 @@ import {
 import { createTokenAdminRouter } from "./token-admin";
 import { grantHasScope } from "./token-scopes";
 import { resolveMailboxDomain } from "./admin-boundary";
-import {
-  createMcpOAuthProvider,
-  isMcpOAuthPath,
-  requiredMcpResource,
-} from "./mcp-oauth";
+import { handleMcpRequest } from "./mcp";
 import { mailboxes, deliveryEventReceipts, inboundObjects, auditEvents, outboundRoutes, productDomains, reconciliationCheckpoints, routeRepairRequests, sendIntentProjection, threads } from "./db/schema";
 import { EmailAgent } from "./email-agent";
 import { createEmailResolver } from "./email-resolver";
@@ -111,26 +107,17 @@ app.get("/health", async (context) => {
   const missing: string[] = [];
   const env = context.env as Env & Record<string, unknown>;
   for (const binding of [
-    "DB", "MAIL_OBJECTS", "OAUTH_KV", "EmailAgent", "ThreadAgent",
+    "DB", "MAIL_OBJECTS", "EmailAgent", "ThreadAgent",
     "EMAIL_EVENTS", "EMAIL", "AI", "LOADER",
   ] as const) {
     if (!env[binding]) missing.push(binding);
   }
   for (const secret of [
-    "EMAIL_SECRET", "ACCESS_TEAM_DOMAIN", "ACCESS_AUD", "MCP_SERVER_URL",
-    "ACCESS_CLIENT_ID", "ACCESS_CLIENT_SECRET", "ACCESS_TOKEN_URL",
-    "ACCESS_AUTHORIZATION_URL", "ACCESS_JWKS_URL", "COOKIE_ENCRYPTION_KEY",
+    "EMAIL_SECRET", "ACCESS_TEAM_DOMAIN", "ACCESS_AUD",
   ] as const) {
     if (!env[secret]) missing.push(secret);
   }
   if (env.AUTH_MODE !== "access") missing.push("AUTH_MODE");
-  if (env.MCP_SERVER_URL) {
-    try {
-      requiredMcpResource(context.env);
-    } catch {
-      missing.push("MCP_SERVER_URL_INVALID");
-    }
-  }
 
   let migrationReady = false;
   if (env.DB) {
@@ -1946,18 +1933,8 @@ async function resolveOwnerFromSendIntentForProvider(
 
 export default {
   async fetch(request, env, ctx): Promise<Response> {
-    const url = new URL(request.url);
-    if (isMcpOAuthPath(url.pathname)) {
-      try {
-        const resource = requiredMcpResource(env);
-        if (url.origin !== resource.origin) return new Response("Not found", { status: 404 });
-        return createMcpOAuthProvider(resource, app).fetch(request, env, ctx);
-      } catch (error) {
-        console.error("MCP OAuth configuration error", {
-          error: error instanceof Error ? error.message : String(error),
-        });
-        return Response.json({ error: "MCP authentication is not configured" }, { status: 503 });
-      }
+    if (new URL(request.url).pathname === "/mcp") {
+      return handleMcpRequest(request, env, ctx, app);
     }
     return app.fetch(request, env, ctx);
   },

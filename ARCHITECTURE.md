@@ -821,13 +821,15 @@ action rather than inventing routing or being dropped.
 ## 19. API boundaries
 
 The Hono API remains the only business API used by the browser, CLI, and MCP
-server. MCP uses its own Cloudflare Access for SaaS OAuth flow and does not
-accept Email Hub API tokens. Model-written JavaScript runs in an isolated Code
-Mode Worker and can invoke only host-side operations derived from the granted
-OAuth scopes. A one-shot in-isolate capability carries the verified Access
-identity into Hono without forwarding a bearer credential; Hono re-authorizes
-every operation. Provider submission remains a separate human-approved MCP tool
-and is never callable from generated code.
+server. The self-hosted Access application uses Managed OAuth for MCP clients;
+Access resolves opaque OAuth tokens at the edge and the Worker validates the
+injected Access JWT using the same issuer/audience rules as browser requests.
+MCP does not accept Email Hub API tokens. Model-written JavaScript runs in an
+isolated Code Mode Worker and can invoke only the fixed MCP operation set. A
+one-shot in-isolate capability carries the verified Access identity into Hono
+without forwarding a bearer credential; Hono re-authorizes every operation.
+Provider submission remains a separate human-approved MCP tool and is never
+callable from generated code.
 
 Core resources:
 

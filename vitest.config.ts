@@ -11,20 +11,10 @@ export default defineConfig({
         find: "@cloudflare/codemode",
         replacement: new URL("./worker/test-codemode.ts", import.meta.url).pathname,
       },
-      {
-        find: "cloudflare:workers",
-        replacement: new URL("./worker/test-cloudflare-workers.ts", import.meta.url).pathname,
-      },
     ],
   },
   test: {
     environment: "node",
-    setupFiles: ["./worker/test-setup.ts"],
-    server: {
-      deps: {
-        inline: ["@cloudflare/workers-oauth-provider"],
-      },
-    },
     include: [
       "worker/**/*.test.ts",
       "src/lib/**/*.test.ts",
